@@ -17,6 +17,13 @@
   [`tests/spec/`](tests/spec/README.md)：三个运行例 stdout + 退出码实测通过，
   自检 `shape_sig/cache_hit/lru_evict/invalidate` 全 OK，`doc/wei-examples/` 41 例
   与 shipped 逐例对比 **41/41 一致、零回归**
+- 双轨特化·阶段 2（类型分支折叠）：`Specializer::markTypeBranches` 据类型实参把
+  `if (T is int)` 解析为常量 `BoolLit` 写回条件，`IfStmt` 注解保留原始判定
+  （`type_branch_want` / `type_branch_taken`）。类型检查放行，`NativeGen` 既有常量
+  `if` 折叠路径只发射命中分支并补 `proofNote`。同一模板 int / double 双型调用分别
+  折叠出 then / else（`tests/spec/generic_branch_fold.wei` → `1` 然后 `2`）。机制上
+  改在特化期解析为常量 AST（蓝图原设想 NativeGen 代码生成期打补丁），结果等价、
+  风险更低。阶段 2 同样 **41/41 零回归**
 - [`BEYOND-RUST.md`](BEYOND-RUST.md)：超越 Rust 的长期技术计划。明确「不比生态、
   只比六个可度量维度」的边界，给出错误流图（EFG）、区域 + 线性能力令牌、
   零工具链自举、诊断即修复四条不抄 Rust 的技术主线，以及 P0–P5 每期的
@@ -37,10 +44,10 @@
 
 ### Known Issues
 
-- 双轨特化仅完成阶段 1：`branch_kind` 只标记不折叠，含 `if (T is int)` 的模板尚不能
-  编译为可运行程序（类型检查拒值位置的 `T`）；代码生成期分支折叠属阶段 2。
-  `SpecCache` 载荷尚不含机器码（native 特化属阶段 2）。JIT 轨属阶段 3，与
-  `BEYOND-RUST.md` P3「不做 JIT」决策冲突，落地前需另行评审
+- 双轨特化完成阶段 1 + 2（分层特化 + 类型分支折叠）；阶段 3 未做：`SpecCache` 载荷
+  尚不含机器码、调用点特化桩与 JIT 运行期特化属阶段 3，与 `BEYOND-RUST.md` P3
+  「不做 JIT」决策冲突，且 `mprotect(RX)` 撞 W^X，落地前需另行评审。值形参
+  （`<N: int>`）折叠待解析器支持后接通
 
 ---
 

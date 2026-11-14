@@ -785,6 +785,11 @@ namespace wei::ast {
 		enum class BranchKind { Normal, OnTypeParam, OnValueParam };
 		BranchKind branch_kind = BranchKind::Normal;
 		std::string type_param_name;   /* OnTypeParam/OnValueParam 时记录形参名 */
+		/* 阶段 2：类型分支解析结果。Specializer 据类型实参把 `T is int` 解析为
+		   常量 BoolLit 写回 cond（类型检查与既有常量 if 折叠自然放行），下列字段
+		   保留原始判定供 dump/调试。-1=未解析；1=命中 then；0=命中 else。 */
+		int type_branch_taken = -1;
+		std::string type_branch_want;  /* 比较的目标类型名，如 "int" */
 	};
 
 	struct ForStmt {
@@ -3417,6 +3422,8 @@ namespace wei::ast {
 				c.line = n.line; c.col = n.col;
 				c.branch_kind = n.branch_kind;
 				c.type_param_name = n.type_param_name;
+				c.type_branch_taken = n.type_branch_taken;
+				c.type_branch_want = n.type_branch_want;
 				if (n.cond) c.cond = cloneExprSub(*n.cond, m);
 				for (auto& st : n.then_body) c.then_body.push_back(cloneStmtSub(st, m));
 				for (auto& st : n.else_body) c.else_body.push_back(cloneStmtSub(st, m));
@@ -17691,6 +17698,11 @@ void NativeGen::gen_yield_stmt(wei::ast::YieldStmt& n) {
 					}
 				}
 				if (auto* bl = std::get_if<BoolLit>(n.cond.get())) {
+					/* 阶段 2：特化期已把 `T is int` 解析为常量，这里走既有常量
+					   折叠路径，只发射命中分支。补一条证明注记供 -g 审计。 */
+					if (n.branch_kind == IfStmt::BranchKind::OnTypeParam)
+						self->proofNote(("类型分支折叠 " + n.type_param_name + " is "
+						                + n.type_branch_want + (bl->value ? " -> then" : " -> else")).c_str(), n.line);
 					if (bl->value) {
 						if (!n.then_body.empty()) {
 							self->gen_block(n.then_body);

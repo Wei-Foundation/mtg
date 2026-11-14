@@ -298,7 +298,7 @@ struct Specializer {
 
 		std::set<std::string> tpnames;
 		for (const auto& p : ctx.tmpl->params) tpnames.insert(p.name);
-		markTypeBranches(inst, tpnames);
+		markTypeBranches(inst, tpnames, tm);
 
 		inst.type_params.clear();   /* 实例不再是模板 */
 		return inst;
@@ -309,10 +309,15 @@ struct Specializer {
 		wei::mono::Subst s; s.m = m; s.func(f);
 	}
 
-	/* 类型分支打标记：把 cond 为 `T is <type>`（T 是类型形参）的 IfStmt 标成
-	   OnTypeParam，记录形参名。**不删分支、不重写 AST**——折叠留给阶段 2 的
-	   NativeGen 跳板补丁，特化 AST 因此保留完整可 dump 信息。 */
-	void markTypeBranches(FuncDecl& f, const std::set<std::string>& tpnames) {
+	/* 类型分支解析（阶段 2）：把 cond 为 `T is <type>`（T 是类型形参）的 IfStmt
+	   标成 OnTypeParam，据类型实参算出命中分支，并把 cond 解析为常量 BoolLit。
+	   解析为常量后，类型检查不再把值位置的 T 当未声明标识符，NativeGen 既有的
+	   常量 if 折叠路径（BoolLit cond 只发射命中分支）自然完成折叠——无需新增
+	   codegen 路径。原始判定（形参名/目标类型/命中支）保留在注解里供 dump 调试。
+	   注：蓝图原设想由 NativeGen 持特化上下文在代码生成期打补丁；此处改在特化期
+	   解析为常量 AST，结果等价、风险更低，且特化 AST 仍可 dump 出折叠决策。 */
+	void markTypeBranches(FuncDecl& f, const std::set<std::string>& tpnames,
+	                      const std::map<std::string, std::string>& typeArgs) {
 		wei::mono::StmtFn sf = [&](Stmt& s) {
 			auto* ifs = std::get_if<IfStmt>(&s);
 			if (!ifs || !ifs->cond) return;
@@ -322,6 +327,12 @@ struct Specializer {
 			if (id && tpnames.count(id->name)) {
 				ifs->branch_kind = IfStmt::BranchKind::OnTypeParam;
 				ifs->type_param_name = id->name;
+				ifs->type_branch_want = is->type_name;
+				auto it = typeArgs.find(id->name);
+				std::string actual = (it == typeArgs.end()) ? std::string() : it->second;
+				int taken = (!actual.empty() && weiTypeCodeOf(actual) == weiTypeCodeOf(is->type_name)) ? 1 : 0;
+				ifs->type_branch_taken = taken;
+				ifs->cond = std::make_unique<Expr>(BoolLit{taken != 0});
 			}
 		};
 		wei::mono::ExprFn ef = [](Expr&) {};
@@ -418,7 +429,8 @@ struct WeiDumper {
 			else if constexpr (std::is_same_v<T, IfStmt>) {
 				pad(); os << "if ("; if (n.cond) expr(*n.cond); os << ") {";
 				if (n.branch_kind == IfStmt::BranchKind::OnTypeParam)
-					os << "  /* [spec] OnTypeParam " << n.type_param_name << " */";
+					os << "  /* [spec] " << n.type_param_name << " is " << n.type_branch_want
+					   << " -> " << (n.type_branch_taken == 1 ? "then" : "else") << " */";
 				else if (n.branch_kind == IfStmt::BranchKind::OnValueParam)
 					os << "  /* [spec] OnValueParam " << n.type_param_name << " */";
 				os << '\n';

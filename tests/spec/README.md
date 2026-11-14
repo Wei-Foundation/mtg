@@ -1,7 +1,7 @@
-# 双轨特化 · 阶段 1 验收（wei::spec）
+# 双轨特化 · 阶段 1 + 2 验收（wei::spec）
 
 关联：`BEYOND-RUST.md`、`src/spec.h`、`src/main.cpp`（`wei::mono` 接入点）。
-状态：阶段 1 已落地并实测通过；阶段 2/3 未做。
+状态：阶段 1（分层特化）+ 阶段 2（类型分支折叠）已落地并实测通过；阶段 3（JIT）未做。
 
 ## 1. 这一阶段做了什么
 
@@ -20,13 +20,27 @@
 ## 2. 边界（硬性，未越界）
 
 - `Specializer` 输出 `FuncDecl`（新 AST），**不是机器码**；机器码仍由 `NativeGen` 发射。
-- `branch_kind` 只标记、不删分支；阶段 1 后端忽略它，仍按普通 `if` 发射 → **零行为改动**。
 - `branch_kind` 是特化产物而非源码语义，每次特化重新推导，**不持久化进 `.mod`**，
   故 modcache 编解码未改、`.mod` 格式稳定。
 - 不引入 JIT、不 `mprotect`、不写可执行内存。JIT 轨属阶段 3，且与 `BEYOND-RUST.md`
   P3「不做 JIT」的现行决策冲突，落地前需另行评审。
-- `SpecCache` 阶段 1 真实参与键控与命中统计，但载荷 `NativeCodeBlock` 尚不含机器码
-  （native 特化属阶段 2）。自检验证的是缓存键控 / LRU / 失效逻辑本身。
+- `SpecCache` 真实参与键控与命中统计，但载荷 `NativeCodeBlock` 尚不含机器码
+  （native 特化属阶段 3）。自检验证的是缓存键控 / LRU / 失效逻辑本身。
+
+## 2.5 阶段 2：类型分支折叠
+
+`Specializer::markTypeBranches` 据类型实参把 `if (T is int)` 解析为常量 `BoolLit`
+写回 `cond`，并在 `IfStmt` 注解里保留原始判定（`type_param_name` / `type_branch_want` /
+`type_branch_taken`）。解析为常量后：
+
+- 类型检查不再把值位置的 `T` 当未声明标识符（看到的是 `if (true/false)`）；
+- `NativeGen` **既有**的常量 `if` 折叠路径（`BoolLit` 条件只发射命中分支）自然完成
+  折叠，无需新增 codegen 路径；命中分支补一条 `proofNote` 供 `-g` 审计。
+
+机制取舍：蓝图原设想由 `NativeGen` 持特化上下文在代码生成期打跳板补丁（含 int3 死分支
+标记）；此处改在特化期解析为常量 AST，结果等价、风险更低，特化 AST 仍可 dump 出折叠
+决策（`[spec] T is int -> then/else`）。同一模板用 int / double 两型调用，分别折叠出
+then / else，机器码不同（见 `generic_branch_fold.wei`）。
 
 ## 3. 用例与实测期望
 
@@ -35,11 +49,12 @@
 | `generic_id.wei` | 单类型参数特化 | `mtg build generic_id.wei -o a.exe && a.exe` | `42` | 0 |
 | `generic_multi.wei` | 多类型参数 + 多模板 | 同上 | `7` 然后 `99` | 0 |
 | `generic_nested.wei` | 嵌套泛型递归特化 | 同上 | `123` | 0 |
-| `generic_branch.wei` | 分支标记（dump-only） | `WEI_SPEC_DUMP=1 mtg build generic_branch.wei` | dump 含 `[spec] OnTypeParam T` | 构建在类型检查阶段拒（设计内） |
+| `generic_branch.wei` | 类型分支折叠（int） | `mtg build generic_branch.wei -o a.exe && a.exe` | `1` | 0 |
+| `generic_branch_fold.wei` | 同模板双型折叠 | `mtg build generic_branch_fold.wei -o a.exe && a.exe` | `1` 然后 `2` | 0 |
 
-`generic_branch.wei` 在阶段 1 **不能**编译为可运行程序：只标记不折叠，类型检查仍看到
-值位置的 `T`，报「未声明标识符: T」。运行时分支折叠属阶段 2（`NativeGen` 跳板补丁）。
-其验收手段是 dump 对比，不是运行。
+`generic_branch_fold.wei` 是阶段 2 的核心验收：`pick<int>(5)` 折叠出 then（`1`），
+`pick<double>(2.5)` 折叠出 else（`2`）。dump 应分别含 `[spec] T is int -> then` 与
+`[spec] T is int -> else`，证明同一模板按类型实参折叠出不同分支。
 
 ## 4. 环境开关
 
@@ -53,10 +68,12 @@
 
 - 构建：`g++ -std=c++26 -O3 -Wl,--no-insert-timestamp -o mtg.exe src/main.cpp` 通过，无警告。
 - 三个运行例 stdout 与退出码均符合 §3 期望。
-- 分支例 dump：`if (T is int) {  /* [spec] OnTypeParam T */` —— 标记正确。
+- 阶段 2 折叠例：`generic_branch.wei` → `1`（rc=0）；`generic_branch_fold.wei` → `1` 然后
+  `2`（rc=0）。dump：`pick<int>` → `if (true) { /* [spec] T is int -> then */`，
+  `pick<double>` → `if (false) { /* [spec] T is int -> else */` —— 同模板双型折叠正确。
 - 自检：`shape_sig=OK cache_hit=OK lru_evict=OK invalidate=OK (hits=3 misses=2 evictions=1)`。
 - 回归：`doc/wei-examples/` 全 41 例，shipped 与新编译器逐例对比 stdout + 退出码，
-  **41/41 一致，零回归**（含 7 例两边同样构建失败，退出码一致）。
+  阶段 1 与阶段 2 均 **41/41 一致，零回归**（含 7 例两边同样构建失败，退出码一致）。
 - 提速：`TemplateRegistry.body_hash` 由 `dumpFuncAsWei` 全量源码渲染改为零渲染的
   结构化指纹 `hashFuncStructural`（复用 AST 遍历器混合节点类型与关键字段），去掉
   每个模板一次的 ostringstream 缩进/整数格式化开销。
@@ -81,6 +98,7 @@ WEI_SPEC_DUMP=1 WEI_SPEC_STATS=1 WEI_SPEC_SELFTEST=1 \
 
 ## 7. 下一阶段（未做）
 
-- 阶段 2：`NativeGen` 据 `branch_kind` 做跳板补丁（代码生成期折叠类型分支），
-  `SpecCache` 载荷接真实机器码。
-- 阶段 3：调用点特化桩 + JIT 轨（需先评审与 P3「不做 JIT」决策的冲突）。
+- 阶段 3：调用点特化桩 + JIT 运行期特化，`SpecCache` 载荷接真实机器码。需先评审与
+  P3「不做 JIT」决策的冲突，以及 `mprotect(RX)` 与 W^X 的矛盾。
+- 值形参（`<N: int>`）：解析器 `parseTypeParams` 目前只产出类型形参，值形参折叠
+  （`Specializer::propagateConstants` 已就绪）待解析器支持后接通。

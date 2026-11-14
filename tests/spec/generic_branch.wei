@@ -1,9 +1,9 @@
-// 阶段 1 分支标记验收例（dump-only）。
-// 验证 Specializer::markTypeBranches：特化 AST 中 if (T is int) 应被标注
-// [spec] OnTypeParam T。阶段 1 只标记不折叠，故本例尚不能编译为可运行程序——
-// 类型检查仍会看到值位置的 T 并报"未声明标识符: T"，这是设计内的：运行时
-// 分支折叠属阶段 2（NativeGen 跳板补丁）。
-// 验收：WEI_SPEC_DUMP=1 mtg build generic_branch.wei，检查 stderr 的 dump。
+// 类型分支标记/折叠验收例。
+// 阶段 1：Specializer::markTypeBranches 标记 if (T is int) 为 OnTypeParam。
+// 阶段 2：据类型实参把条件解析为常量并折叠。pick(5) 推导 T=int，命中 then。
+// 期望 stdout: 1，退出码 0。双类型对照见 generic_branch_fold.wei。
+// 验收 dump：WEI_SPEC_DUMP=1 mtg build generic_branch.wei，stderr 应含
+//   [spec] T is int -> then
 create.mod Sel::pick<T>(T x).int {
     if (T is int) {
         return 1;
