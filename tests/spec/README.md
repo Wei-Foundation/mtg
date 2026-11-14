@@ -1,7 +1,8 @@
-# 双轨特化 · 阶段 1 + 2 验收（wei::spec）
+# 双轨特化 · 阶段 1 + 2 + 值形参 验收（wei::spec）
 
 关联：`BEYOND-RUST.md`、`src/spec.h`、`src/main.cpp`（`wei::mono` 接入点）。
-状态：阶段 1（分层特化）+ 阶段 2（类型分支折叠）已落地并实测通过；阶段 3（JIT）未做。
+状态：阶段 1（分层特化）+ 阶段 2（类型分支折叠）+ 值形参特化已落地并实测通过；
+阶段 3 主体（JIT 运行期特化）未做。
 
 ## 1. 这一阶段做了什么
 
@@ -42,6 +43,18 @@
 决策（`[spec] T is int -> then/else`）。同一模板用 int / double 两型调用，分别折叠出
 then / else，机器码不同（见 `generic_branch_fold.wei`）。
 
+## 2.6 值形参特化（`<N: int>`）
+
+支持值形参声明 `f<N: int>` 与值实参调用 `f<5>(x)`。`FuncDecl.value_params` /
+`Call.value_args` 贯通解析器、单态化、modcache、克隆与遍历器；单态化把值实参计入
+实例名（`scale_N3` / `scale_N5`），`Specializer::propagateConstants` 把值形参标识符
+折叠为字面量。`generic_value.wei`：`scale<3>(10)`→`30`、`scale<5>(10)`→`50`，dump
+显示 `x*3` / `x*5`。这是蓝图对比表「值形参」行——Rust const generics 仅接受编译期
+常量，此处让特化期已知的值参与折叠。
+
+限制：值实参仅整数字面量；不支持表达式值实参或混合类型+值实参（`f<int, 5>`）；
+值形参类型限内置类型关键字。JIT 运行期特化（蓝图阶段 3 主体）仍未做。
+
 ## 3. 用例与实测期望
 
 | 文件 | 验证点 | 命令 | 期望 stdout | 退出码 |
@@ -51,6 +64,7 @@ then / else，机器码不同（见 `generic_branch_fold.wei`）。
 | `generic_nested.wei` | 嵌套泛型递归特化 | 同上 | `123` | 0 |
 | `generic_branch.wei` | 类型分支折叠（int） | `mtg build generic_branch.wei -o a.exe && a.exe` | `1` | 0 |
 | `generic_branch_fold.wei` | 同模板双型折叠 | `mtg build generic_branch_fold.wei -o a.exe && a.exe` | `1` 然后 `2` | 0 |
+| `generic_value.wei` | 值形参特化 `<N: int>` | `mtg build generic_value.wei -o a.exe && a.exe` | `30` 然后 `50` | 0 |
 
 `generic_branch_fold.wei` 是阶段 2 的核心验收：`pick<int>(5)` 折叠出 then（`1`），
 `pick<double>(2.5)` 折叠出 else（`2`）。dump 应分别含 `[spec] T is int -> then` 与
@@ -100,5 +114,4 @@ WEI_SPEC_DUMP=1 WEI_SPEC_STATS=1 WEI_SPEC_SELFTEST=1 \
 
 - 阶段 3：调用点特化桩 + JIT 运行期特化，`SpecCache` 载荷接真实机器码。需先评审与
   P3「不做 JIT」决策的冲突，以及 `mprotect(RX)` 与 W^X 的矛盾。
-- 值形参（`<N: int>`）：解析器 `parseTypeParams` 目前只产出类型形参，值形参折叠
-  （`Specializer::propagateConstants` 已就绪）待解析器支持后接通。
+- 值形参已支持整数字面量（见 §2.6）；表达式值实参、混合类型+值实参待扩展。

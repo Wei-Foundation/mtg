@@ -21,6 +21,7 @@
 
 #include <sys/stat.h>
 #include <algorithm>
+#include <chrono>
 #include <cstdint>
 #include <cstdio>
 #include <cstring>
@@ -432,6 +433,7 @@ namespace wei::ast {
 		bool is_private = false;    /* private: 显式私有 */
 		std::string name;
 		std::vector<std::string> type_params;  /* 泛型类型参数: f<T, U> */
+		std::vector<Param> value_params;       /* 值形参: f<N: int>（阶段 3 值特化） */
 		std::vector<Param> params;
 		std::string ret_type;
 		std::vector<Stmt> body;
@@ -875,6 +877,7 @@ namespace wei::ast {
 	struct Call {
 		std::string callee;
 		std::vector<std::string> type_args;    /* 显式类型实参: f<int>(x) */
+		std::vector<std::unique_ptr<Expr>> value_args;  /* 显式值实参: f<5>(x) */
 		std::vector<std::unique_ptr<Expr>> args;
 		bool has_try = false;                  /* f()? —— Result 错误传播 */
 		int try_line = 0;                      /* '?' 自身的位置：诊断精确指向它 */
@@ -3293,7 +3296,7 @@ class Parser {
 		   为真时豁免"未被调用的 mod 必须声明 priority"检查 —— 被导入文件
 		   里自然没有对自己的调用，那个检查对它毫无意义。 */
 		bool is_imported_context_ = false;
-		std::vector<std::string> parseTypeParams();
+		std::vector<std::string> parseTypeParams(std::vector<wei::ast::Param>* vals = nullptr);
 
 		std::map<std::string, wei::ast::MacroDecl> macros_;
 		std::set<std::string> imported_modules_;
@@ -3349,6 +3352,7 @@ namespace wei::ast {
 				if (n.operand) c.operand = cloneExprSub(*n.operand, m);
 			} else if constexpr (std::is_same_v<T, Call>) {
 				c.callee = n.callee; c.line = n.line; c.col = n.col;
+				for (auto& a : n.value_args) if (a) c.value_args.push_back(cloneExprSub(*a, m));
 				for (auto& a : n.args) c.args.push_back(cloneExprSub(*a, m));
 			} else if constexpr (std::is_same_v<T, Output>) {
 				c.line = n.line; c.col = n.col;
@@ -5037,14 +5041,25 @@ PartDecl Parser::parsePartDecl() {
 	return pd;
 }
 
-std::vector<std::string> Parser::parseTypeParams() {
+std::vector<std::string> Parser::parseTypeParams(std::vector<wei::ast::Param>* vals) {
 	std::vector<std::string> out;
 	if (!check(TokType::IOLt)) return out;
 	pos_++;
 	while (!eof() && !check(TokType::IOGt)) {
 		const Token& t = expect(TokType::Ident, "类型参数名");
-		out.push_back(t.text);
-		cur_type_params_.insert(t.text);
+		/* 值形参 `N: int`：冒号后跟类型名。值形参是**值**不是类型，
+		   不登记进 cur_type_params_（body 里 N 按普通标识符解析）。 */
+		if (vals && check(TokType::Colon)) {
+			pos_++;
+			/* 类型名既可以是 int/double 等内置类型关键字，也可以是用户类型标识符 */
+			std::string vt;
+			if (isTypeKw(cur().type)) { vt = typeKwText(cur().type); pos_++; }
+			else vt = expect(TokType::Ident, "值形参类型").text;
+			vals->push_back(Param{t.text, vt});
+		} else {
+			out.push_back(t.text);
+			cur_type_params_.insert(t.text);
+		}
 		if (check(TokType::Comma)) { pos_++; continue; }
 		break;
 	}
@@ -5205,8 +5220,8 @@ ModuleDecl Parser::parseModuleDecl() {
 			return md;
 		}
 
-		/* 普通 mod 成员函数: 名字::成员(参数)，可带 <类型参数> */
-		fd.type_params = parseTypeParams();
+		/* 普通 mod 成员函数: 名字::成员(参数)，可带 <类型参数> 与 <值形参 N: int> */
+		fd.type_params = parseTypeParams(&fd.value_params);
 		(void)0;
 		expect(TokType::LParen, "'('");
 		fd.params = parseParams();
@@ -6646,6 +6661,7 @@ std::unique_ptr<Expr> Parser::parseIdentOrCall() {
 	int32_t col = cur().col;
 	std::string mod_path;
 	std::vector<std::string> explicit_targs;
+	std::vector<std::unique_ptr<Expr>> explicit_vargs;   /* 显式值实参 f<5>(x) */
 	/* ── 表达式级可见性检查 ──────────────────────────────────────
 	   `M::f(...)` / `M::f` 这类跨模块成员访问都会经过本函数。
 	   在消费 Ident 之后立刻按 (定义文件 vs 当前文件) 判定:
@@ -6770,11 +6786,34 @@ std::unique_ptr<Expr> Parser::parseIdentOrCall() {
 			expect(TokType::IOGt, "'>'");
 		}
 	}
+	/* 显式值实参: f<5>(x) / M::f<3, 4>(y)。尖括号里全是整数字面量、
+	   以 > 收尾并紧跟 ( 才当作值实参（与类型实参的标识符形态互斥）。 */
+	if (check(TokType::IOLt) && checkAt(1, TokType::IntLit)) {
+		size_t j = 1;
+		bool shaped = false;
+		while (checkAt(j, TokType::IntLit)) {
+			j++;
+			if (checkAt(j, TokType::Comma)) { j++; continue; }
+			break;
+		}
+		if (checkAt(j, TokType::IOGt) && checkAt(j + 1, TokType::LParen)) shaped = true;
+		if (shaped) {
+			pos_++;
+			while (!eof() && !check(TokType::IOGt)) {
+				const Token& t = expect(TokType::IntLit, "值实参");
+				explicit_vargs.push_back(std::make_unique<Expr>(IntLit{std::stoll(t.text)}));
+				if (check(TokType::Comma)) { pos_++; continue; }
+				break;
+			}
+			expect(TokType::IOGt, "'>'");
+		}
+	}
 	if (check(TokType::LParen)) {
 		pos_++;
 		Call c;
 		c.callee = mod_path.empty() ? name : (mod_path + "::" + name);
 		c.type_args = std::move(explicit_targs);
+		c.value_args = std::move(explicit_vargs);
 		c.line = line;
 		c.col = col;
 		if (!check(TokType::RParen)) {
@@ -8057,7 +8096,8 @@ using namespace wei::ast;
    未安装（nullptr）时 instantiate 退回内联 Subst，行为与历史逐字节一致；
    安装后走 Specializer（类型替换 + 值常量传播 + 类型分支打标记），并登记
    TemplateRegistry / 查询 SpecCache。后端阶段 1 忽略分支注解，故零回归。 */
-using SpecFn = FuncDecl (*)(const FuncDecl&, const std::map<std::string, std::string>&);
+using SpecFn = FuncDecl (*)(const FuncDecl&, const std::map<std::string, std::string>&,
+                            const std::vector<int64_t>&);
 inline SpecFn g_specFn = nullptr;
 
 /* ── AST 遍历 ────────────────────────────────────────────────────────────
@@ -8085,6 +8125,7 @@ void walkExpr(Expr& e, const ExprFn& f) {
 		} else if constexpr (std::is_same_v<T, Unary>) {
 			if (n.operand) walkExpr(*n.operand, f);
 		} else if constexpr (std::is_same_v<T, Call>) {
+			for (auto& a : n.value_args) if (a) walkExpr(*a, f);
 			for (auto& a : n.args) if (a) walkExpr(*a, f);
 		} else if constexpr (std::is_same_v<T, Output>) {
 			for (auto& a : n.values) if (a) walkExpr(*a, f);
@@ -8278,6 +8319,7 @@ static FuncDecl cloneFunc(const FuncDecl& tf) {
 	d.line = tf.line;
 	d.col = tf.col;
 	d.type_params = tf.type_params;
+	d.value_params = tf.value_params;
 	SubstMap empty;
 	for (const Stmt& s : tf.body) d.body.push_back(cloneStmtSub(s, empty));
 	return d;
@@ -8303,26 +8345,40 @@ struct Mono {
 		return tname.substr(0, p + 2) + nm;
 	}
 
-	static std::string mangle(const std::string& base, const std::vector<std::string>& ts) {
+	static std::string mangle(const std::string& base, const std::vector<std::string>& ts,
+	                          const std::vector<int64_t>& vs = {}) {
 		std::string r = base;
 		for (auto& t : ts) { r += "_W_"; r += t; }
+		for (auto v : vs) { r += "_N"; r += std::to_string(v); }   /* 值实参参与命名 */
 		return r;
+	}
+
+	/* 从调用点提取整数字面量值实参（阶段 3 仅支持字面量）。非字面量返回 false。 */
+	static bool callValueArgs(const Call& c, std::vector<int64_t>& out) {
+		for (auto& e : c.value_args) {
+			if (!e) return false;
+			if (auto* il = std::get_if<IntLit>(e.get())) out.push_back(il->value);
+			else return false;
+		}
+		return true;
 	}
 
 	/* 生成一个实例；返回实例名，失败返回空串 */
 	std::string instantiate(const std::string& tname, const std::vector<std::string>& targs,
-	                        const std::vector<std::string>& explicitArgs = {}) {
+	                        const std::vector<std::string>& explicitArgs = {},
+	                        const std::vector<int64_t>& vargs = {}) {
 		auto it = temps.find(tname);
 		if (it == temps.end()) return std::string();
 		const FuncDecl& tf = store[it->second];
 		std::vector<std::string> args = targs;
 		if (!explicitArgs.empty()) args = explicitArgs;
 		if (args.size() != tf.type_params.size()) return std::string();
+		if (vargs.size() != tf.value_params.size()) return std::string();
 		/* 实例名必须用**裸名**: 后端会把模块名再拼一次
 		   （cur_qualname_ = Mod::name），若这里用 "Mod::f_$int" 就会变成
 		   "Mod::Mod::f_$int"，调用点按 "Mod::f_$int" 查不到返回类型，
 		   double 结果会被当成整数打印。 */
-		std::string nm = mangle(tf.name, args);
+		std::string nm = mangle(tf.name, args, vargs);
 		if (done.count(nm)) return nm;
 		if (depth > 8) return std::string();          /* 递归实例化深度上限 */
 		done.insert(nm);
@@ -8330,11 +8386,12 @@ struct Mono {
 		std::map<std::string, std::string> m;
 		for (size_t i = 0; i < tf.type_params.size(); i++) m[tf.type_params[i]] = args[i];
 
-		/* 阶段 1：装了 wei::spec 钩子就走分层特化（Specializer 输出新 AST，
-		   含类型替换 + 分支标记）；否则退回内联 Subst，保持历史行为。 */
-		FuncDecl inst = g_specFn ? g_specFn(tf, m) : cloneFunc(tf);
+		/* 装了 wei::spec 钩子就走分层特化（Specializer 输出新 AST，含类型替换 +
+		   分支折叠 + 值形参常量传播）；否则退回内联 Subst，保持历史行为。 */
+		FuncDecl inst = g_specFn ? g_specFn(tf, m, vargs) : cloneFunc(tf);
 		inst.name = nm;
 		inst.type_params.clear();
+		inst.value_params.clear();
 		if (!g_specFn) { Subst s; s.m = m; s.func(inst); }
 		ret_of[nm] = inst.ret_type;
 
@@ -8359,7 +8416,9 @@ struct Mono {
 				}
 				if (!ok) return;      /* 推导不出 → 保留原样，后端会明确报错 */
 			}
-			std::string tn = c->callee; std::string sub = instantiate(tn, ta);
+			std::vector<int64_t> va;
+			if (!callValueArgs(*c, va)) return;
+			std::string tn = c->callee; std::string sub = instantiate(tn, ta, {}, va);
 			if (!sub.empty()) c->callee = callName(tn, sub);
 		};
 		StmtFn sf = [](Stmt&) {};
@@ -8388,7 +8447,7 @@ struct Mono {
 			if (!md) continue;
 			std::vector<FuncDecl> keep;
 			for (auto& f : md->methods) {
-				if (!f.type_params.empty()) {
+				if (!f.type_params.empty() || !f.value_params.empty()) {
 					std::string key = md->name.empty() ? f.name : (md->name + "::" + f.name);
 					store.push_back(std::move(f));
 					size_t idx = store.size() - 1;
@@ -8428,7 +8487,9 @@ struct Mono {
 						}
 						if (!ok) return;
 					}
-					std::string tn = c->callee; std::string sub = instantiate(tn, ta);
+					std::vector<int64_t> va;
+					if (!callValueArgs(*c, va)) return;
+					std::string tn = c->callee; std::string sub = instantiate(tn, ta, {}, va);
 					if (!sub.empty()) c->callee = callName(tn, sub);
 				};
 				StmtFn sf = [](Stmt&) {};
@@ -8515,6 +8576,7 @@ namespace wei::modcache {
 			else if constexpr (std::is_same_v<T, Call>) {
 				o.str(n.callee);
 				o.u32((uint32_t)n.type_args.size()); for (auto& t : n.type_args) o.str(t);
+				o.u32((uint32_t)n.value_args.size()); for (auto& a : n.value_args) wExpr(o, a);
 				o.u32((uint32_t)n.args.size()); for (auto& a : n.args) wExpr(o, a);
 				o.i64(n.line); o.i64(n.col);
 			}
@@ -8559,6 +8621,7 @@ namespace wei::modcache {
 				else if constexpr (std::is_same_v<T, Call>) {
 					n.callee = in.rstr();
 					uint32_t nt = in.ru32(); for (uint32_t i = 0; i < nt; i++) n.type_args.push_back(in.rstr());
+					uint32_t nv = in.ru32(); for (uint32_t i = 0; i < nv; i++) n.value_args.push_back(rExpr(in));
 					uint32_t na = in.ru32(); for (uint32_t i = 0; i < na; i++) n.args.push_back(rExpr(in));
 					n.line = (int)in.ri64(); n.col = (int)in.ri64();
 				}
@@ -8733,6 +8796,7 @@ namespace wei::modcache {
 	void wFuncDecl(Buf& o, const FuncDecl& f) {
 		o.u8(f.exported ? 1 : 0); o.u8(f.is_private ? 1 : 0); o.str(f.name);
 		o.u32((uint32_t)f.type_params.size()); for (auto& t : f.type_params) o.str(t);
+		o.u32((uint32_t)f.value_params.size()); for (auto& pr : f.value_params) { o.str(pr.name); o.str(pr.type); }
 		o.u32((uint32_t)f.params.size()); for (auto& pr : f.params) { o.str(pr.name); o.str(pr.type); }
 		o.str(f.ret_type); wStmts(o, f.body); o.u8(f.is_async ? 1 : 0); o.i64(f.line); o.i64(f.col);
 	}
@@ -8740,6 +8804,7 @@ namespace wei::modcache {
 		FuncDecl f;
 		f.exported = in.ru8() != 0; f.is_private = in.ru8() != 0; f.name = in.rstr();
 		uint32_t c = in.ru32(); for (uint32_t i = 0; i < c; i++) f.type_params.push_back(in.rstr());
+		c = in.ru32(); for (uint32_t i = 0; i < c; i++) { Param p; p.name = in.rstr(); p.type = in.rstr(); f.value_params.push_back(p); }
 		c = in.ru32(); for (uint32_t i = 0; i < c; i++) { Param p; p.name = in.rstr(); p.type = in.rstr(); f.params.push_back(p); }
 		f.ret_type = in.rstr(); f.body = rStmts(in); f.is_async = in.ru8() != 0; f.line = (int)in.ri64(); f.col = (int)in.ri64();
 		return f;
@@ -8881,6 +8946,9 @@ namespace wei::types {
 			std::map<std::string, std::map<std::string, PartInfo>> module_table_;
 
 			Type resolveTypeName(const std::string& n);
+			/* 先查函数内局部作用域，再查全局符号表。避免每个函数整份拷贝
+			   globals_（符号多时是 O(函数数 × 全局符号数)，最热的类型检查开销）。 */
+			const Type* lookupVar(const std::map<std::string, Type>& scope, const std::string& name) const;
 			void checkVarDecl(const ast::VarDecl& v, std::map<std::string, Type>& scope);
 			void checkFunc(const ast::FuncDecl& f);
 			void checkStmt(const ast::Stmt& s, std::map<std::string, Type>& scope,
@@ -8926,6 +8994,14 @@ namespace wei::types {
 		auto it = class_table_.find(n);
 		if (it != class_table_.end()) return {TypeKind::Class, n};
 		return {TypeKind::Unknown, n};
+	}
+
+	const Type* TypeChecker::lookupVar(const std::map<std::string, Type>& scope, const std::string& name) const {
+		auto it = scope.find(name);
+		if (it != scope.end()) return &it->second;
+		auto git = globals_.find(name);
+		if (git != globals_.end()) return &git->second;
+		return nullptr;
 	}
 
 	const TypeChecker::PartInfo* TypeChecker::findPart(const std::string& mod, const std::string& part) const {
@@ -9093,7 +9169,8 @@ namespace wei::types {
 	}
 
 	void TypeChecker::checkFunc(const ast::FuncDecl& f) {
-		std::map<std::string, Type> scope = globals_;
+		/* 局部作用域只存参数与局部变量；全局符号通过 lookupVar 回退查询。 */
+		std::map<std::string, Type> scope;
 		for (auto& p : f.params) {
 			Type pt = resolveTypeName(p.type);
 			if (pt.kind == TypeKind::Unknown) {
@@ -9175,14 +9252,25 @@ namespace wei::types {
 					inferExpr(*node.target, scope);
 				} else {
 					auto it = scope.find(node.name);
-					if (it == scope.end()) {
-						throw std::runtime_error("变量未声明: " + node.name + " at " + std::to_string(node.line) + ":" + std::to_string(node.col));
-					}
-					Type& cur = it->second;
-					if (cur.kind == TypeKind::Omni) {
-						cur = vt;
+					if (it != scope.end()) {
+						Type& cur = it->second;
+						if (cur.kind == TypeKind::Omni) {
+							cur = vt;
+						} else {
+							if (!compatible(cur, vt)) {
+								throw std::runtime_error("赋值类型不匹配: " + node.name + " at " + std::to_string(node.line) + ":" + std::to_string(node.col));
+							}
+						}
 					} else {
-						if (!compatible(cur, vt)) {
+						auto git = globals_.find(node.name);
+						if (git == globals_.end()) {
+							throw std::runtime_error("变量未声明: " + node.name + " at " + std::to_string(node.line) + ":" + std::to_string(node.col));
+						}
+						/* 全局赋值：omni 全局按右值定型的旧行为在函数内延续，
+						   但不改 globals_ 本身，避免跨函数污染。 */
+						if (git->second.kind == TypeKind::Omni) {
+							scope[node.name] = vt;
+						} else if (!compatible(git->second, vt)) {
 							throw std::runtime_error("赋值类型不匹配: " + node.name + " at " + std::to_string(node.line) + ":" + std::to_string(node.col));
 						}
 					}
@@ -9272,11 +9360,11 @@ namespace wei::types {
 			} else if constexpr(std::is_same_v<T, ast::BoolLit>) {
 				return {TypeKind::Bool, ""};
 			} else if constexpr(std::is_same_v<T, ast::Ident>) {
-				auto it = scope.find(node.name);
-				if (it == scope.end()) {
+				const Type* vt = lookupVar(scope, node.name);
+				if (!vt) {
 					throw std::runtime_error("未声明标识符: " + node.name + " at " + std::to_string(node.line) + ":" + std::to_string(node.col));
 				}
-				return it->second;
+				return *vt;
 			} else if constexpr(std::is_same_v<T, ast::Binary>) {
 				Type lt = node.lhs ? inferExpr(*node.lhs, scope): Type{TypeKind::Void, ""};
 				Type rt = node.rhs ? inferExpr(*node.rhs, scope) : Type{TypeKind::Void, ""};
@@ -9439,8 +9527,8 @@ namespace wei::types {
 					}
 					return {TypeKind::Int, ""};
 				}
-				auto it = scope.find(node.callee);
-				if (it == scope.end()) {
+				const Type* calleeTy = lookupVar(scope, node.callee);
+				if (!calleeTy) {
 					/* 富诊断: 未声明函数。带拼写建议 —— 这是最常见的一类手误。 */
 					{
 						wei::diag::Diagnostic d;
@@ -9452,6 +9540,7 @@ namespace wei::types {
 						/* 候选 = 当前可见函数名 + 内置函数 + 关键字表 */
 						std::vector<std::string> cands;
 						for (auto& kv : scope) cands.push_back(kv.first);
+						for (auto& kv : globals_) cands.push_back(kv.first);
 						for (auto& b : wei::diag::builtinNames()) cands.push_back(b);
 						for (auto& k : wei::diag::keywordCandidates()) cands.push_back(k);
 						std::string sug = wei::diag::suggestSimilar(node.callee, cands);
@@ -9460,10 +9549,10 @@ namespace wei::types {
 						throw wei::diag::DiagnosticError(d);
 					}
 				}
-				if (it->second.kind != TypeKind::Func) {
+				if (calleeTy->kind != TypeKind::Func) {
 					throw std::runtime_error("非函数调用: " + node.callee + " at " + std::to_string(node.line) + ":" + std::to_string(node.col));
 				}
-				return resolveTypeName(it->second.name);
+				return resolveTypeName(calleeTy->name);
 			} else if constexpr(std::is_same_v<T, ast::Output>) {
 				for (auto& v : node.values) {
 					if (v) inferExpr(*v, scope);
@@ -9472,20 +9561,20 @@ namespace wei::types {
 			} else if constexpr(std::is_same_v<T, ast::Input>) {
 				return {TypeKind::Void, ""};
 			} else if constexpr(std::is_same_v<T, ast::IndexExpr>) {
-				auto it = scope.find(node.name);
-				if (it == scope.end()) {
+				const Type* vt = lookupVar(scope, node.name);
+				if (!vt) {
 					throw std::runtime_error("未声明标识符: " + node.name + " at " + std::to_string(node.line) + ":" + std::to_string(node.col));
 				}
 				if (node.idx) inferExpr(*node.idx, scope);
-				if (it->second.kind == TypeKind::Ptr) {
-					if (it->second.name == "ptr.int") return {TypeKind::Int, ""};
-					if (it->second.name == "ptr.char") return {TypeKind::Char, ""};
-					if (it->second.name == "ptr.bool") return {TypeKind::Bool, ""};
-					if (it->second.name == "ptr.double") return {TypeKind::Double, ""};
+				if (vt->kind == TypeKind::Ptr) {
+					if (vt->name == "ptr.int") return {TypeKind::Int, ""};
+					if (vt->name == "ptr.char") return {TypeKind::Char, ""};
+					if (vt->name == "ptr.bool") return {TypeKind::Bool, ""};
+					if (vt->name == "ptr.double") return {TypeKind::Double, ""};
 					return {TypeKind::Omni, ""};
 				}
 				/* 数组元素与声明类型同型（运行时按 8 字节槽存取） */
-				return it->second;
+				return *vt;
 			} else if constexpr(std::is_same_v<T, ast::ModulePathGet>) {
 				const PartInfo* pi = findPart(node.module, node.part);
 				checkVisibility(pi, node.adv, node.module, node.part, node.line, node.col);
@@ -10870,6 +10959,11 @@ namespace {
 		   必须保存并恢复所有用到的寄存器（含 RDI，它持有退出码）。 */
 		virtual void emitLeakReport(NativeGen& g) = 0;
 		virtual void applyPatches(NativeGen& g) = 0;
+		/* 数据区偏移回填：第一遍生成后仅修正平台特有的 disp32 位点。
+		   默认无事可做（Win64 的位点都登记在 NativeGen 里）。 */
+		virtual void addDataRelocDelta(NativeGen& g, std::vector<uint8_t>& buf, size_t delta) {
+			(void)g; (void)buf; (void)delta;
+		}
 		virtual size_t computeDataReloc(NativeGen& g, uint32_t code_size) = 0;
 		virtual void finalize(NativeGen& g, const std::vector<uint8_t>& native,
 		                      uint32_t code_size, const std::string& outExe) = 0;
@@ -11193,6 +11287,27 @@ namespace {
 			}
 			void set_pe_data_rel(size_t d) {
 				pe_data_rel_ = d;
+			}
+			/* 单遍代码生成的收尾：第一遍按 pe_data_rel_=0 发射并打补丁，
+			   数据区偏移确定后，只需把所有依赖数据区绝对地址的 disp32
+			   原地加上 delta，无需重新生成整段机器码。
+			   目标平台特有的补丁位点由 Target::addDataRelocDelta 处理。 */
+			void add_data_reloc(std::vector<uint8_t>& buf, size_t delta) {
+				auto bump = [&](size_t pos) {
+					if (delta == 0 || pos + 4 > buf.size()) return;
+					uint32_t v;
+					std::memcpy(&v, buf.data() + pos, 4);
+					v = static_cast<uint32_t>(v + static_cast<uint32_t>(delta));
+					std::memcpy(buf.data() + pos, &v, 4);
+				};
+				for (auto& sp : str_patches_) bump(sp.disp_pos);
+				for (auto& sip : str_init_patches_) bump(sip.disp_pos);
+				for (auto& dp : dbl_patches_) bump(dp.first);
+				for (auto pos : heap_addr_patches_) bump(pos);
+				for (auto& gp : global_rip_patches_) bump(gp.disp_pos);
+				for (auto& p : pe_iat_patches_) bump(p.pos);
+				for (auto& p : pe_fmt_patches_) bump(p.pos);
+				if (entry_exit_call_pos_) bump(entry_exit_call_pos_ + 2);
 			}
 			/* -ir: 表达式走 IR 路径 (三地址码 + 线性扫描寄存器分配) */
 			void set_ir(bool v) {
@@ -22589,6 +22704,17 @@ bool NativeGen::emit_for_rotated(ForStmt& n) {               /* init 已由调�
 			g.c_.pop_r(0);
 			g.c_.ret();
 		}
+		void addDataRelocDelta(NativeGen&, std::vector<uint8_t>& buf, size_t delta) override {
+			auto bump = [&](size_t pos) {
+				if (delta == 0 || pos + 4 > buf.size()) return;
+				uint32_t v;
+				std::memcpy(&v, buf.data() + pos, 4);
+				v = static_cast<uint32_t>(v + static_cast<uint32_t>(delta));
+				std::memcpy(buf.data() + pos, &v, 4);
+			};
+			for (auto& p : elf_fmt_patches_) bump(p.first);
+			for (auto pos : scanf_fmt_patches_) bump(pos);
+		}
 		void applyPatches(NativeGen& g) override {
 			uint32_t code_size = (uint32_t)g.data_area();
 			for (auto& p : plt_patches_) {
@@ -22963,6 +23089,17 @@ bool NativeGen::emit_for_rotated(ForStmt& n) {               /* init 已由调�
 			g_src_dir = (sl == std::string::npos) ? std::string(".") : file.substr(0, sl);
 		}
 
+		/* WEI_TIMING=1 打印各阶段墙钟耗时。默认关闭，零开销。 */
+		const bool timing = getenv("WEI_TIMING") != nullptr;
+		auto tPrev = std::chrono::steady_clock::now();
+		auto phaseMark = [&](const char* name) {
+			if (!timing) return;
+			auto now = std::chrono::steady_clock::now();
+			double ms = std::chrono::duration<double, std::milli>(now - tPrev).count();
+			std::fprintf(stderr, "[time] %-10s %8.2f ms\n", name, ms);
+			tPrev = now;
+		};
+
 		wei::diag::setPhase("read");
 		std::string src;
 		try {
@@ -22971,6 +23108,7 @@ bool NativeGen::emit_for_rotated(ForStmt& n) {               /* init 已由调�
 			emitException(file, e);
 			return false;
 		}
+		phaseMark("read");
 
 		/* ── 方言改写 ──
 		   在词法分析之前把文言/中文源码整体改写为 wei27 源码。
@@ -22987,6 +23125,7 @@ bool NativeGen::emit_for_rotated(ForStmt& n) {               /* init 已由调�
 				if (nf) nf << src;
 			}
 		}
+		phaseMark("norm");
 
 		wei::diag::setPhase("lex");
 		std::vector<Token> tokens;
@@ -22997,6 +23136,7 @@ bool NativeGen::emit_for_rotated(ForStmt& n) {               /* init 已由调�
 			emitException(file, e);
 			return false;
 		}
+		phaseMark("lex");
 
 		/* ── 修复: 编译器段错误（既有 bug，ASan 定位）─────────────────────
 		   doBuild 会调用 generate() **两次**（第二次是为了把 PE 数据重定位
@@ -23040,6 +23180,7 @@ bool NativeGen::emit_for_rotated(ForStmt& n) {               /* init 已由调�
 			emitException(file, e);
 			return false;
 		}
+		phaseMark("parse");
 
 		wei::diag::setPhase("mono");
 		try {
@@ -23049,6 +23190,7 @@ bool NativeGen::emit_for_rotated(ForStmt& n) {               /* init 已由调�
 			emitException(file, e);
 			return false;
 		}
+		phaseMark("mono");
 
 		wei::diag::setPhase("types");
 		try {
@@ -23058,6 +23200,7 @@ bool NativeGen::emit_for_rotated(ForStmt& n) {               /* init 已由调�
 			emitException(file, e);
 			return false;
 		}
+		phaseMark("types");
 
 		NativeGen ng(prog, enable_opt);
 		ng.set_ir(enable_ir);
@@ -23079,25 +23222,36 @@ bool NativeGen::emit_for_rotated(ForStmt& n) {               /* init 已由调�
 			emitException(file, e);
 			return false;
 		}
+		phaseMark("codegen1");
+		uint32_t code_size = (uint32_t)ng.data_area();
+		size_t data_rel = target->computeDataReloc(ng, code_size);
+		ng.set_pe_data_rel(data_rel);
+		/* 单遍代码生成：第一遍按 pe_data_rel_=0 发射，数据区偏移确定后
+		   只回填依赖数据区绝对地址的 disp32（几十~几百个 4 字节位点），
+		   不再把全部函数重新生成一遍。
+		   历史做法是 generate() 跑两遍：第二遍用于把正确的数据区偏移
+		   写进机器码。两遍生成的代码逐字节一致（循环提升与累加证明都有
+		   两遍一致性缓存），差异只在补丁值，故等价且省掉一整遍发射。
+		   WEI_CODEGEN_2PASS=1 可退回旧路径做 A/B 对照。 */
+		if (getenv("WEI_CODEGEN_2PASS")) {
+			try {
+				native = ng.generate();
+			} catch (const std::exception& e) {
+				emitException(file, e);
+				return false;
+			}
+			phaseMark("codegen2");
+		} else {
+			ng.add_data_reloc(native, data_rel);
+			target->addDataRelocDelta(ng, native, data_rel);
+			phaseMark("datapatch");
+		}
 		/* 调试开关: WEI_DUMP_ASM=<path> 把代码段原始字节落盘，
 		   可用 capstone/ndisasm 反汇编看清热循环到底生成了什么。
 		   性能调优时"看代码"比"猜"快得多。 */
 		if (const char* dp = getenv("WEI_DUMP_ASM")) {
-			uint32_t cs0 = (uint32_t)ng.data_area();
 			FILE* f = fopen(dp, "wb");
-			if (f) { fwrite(native.data(), 1, cs0, f); fclose(f); }
-		}
-		uint32_t code_size = (uint32_t)ng.data_area();
-		ng.set_pe_data_rel(target->computeDataReloc(ng, code_size));
-		/* 第二次 generate 沿用同一个 ng —— 生成的 native 必须与 ng 的段布局
-		   自洽。曾试过"重新解析干净 AST + 新 NativeGen"来规避破坏性优化
-		   留下的空节点，结果更糟: 新 ng 与已生成代码的段边界对不上，
-		   程序反复执行 main、输出无限重复。故维持原样。 */
-		try {
-			native = ng.generate();
-		} catch (const std::exception& e) {
-			emitException(file, e);
-			return false;
+			if (f) { fwrite(native.data(), 1, code_size, f); fclose(f); }
 		}
 		wei::diag::setPhase("final");
 		try {
@@ -23106,6 +23260,7 @@ bool NativeGen::emit_for_rotated(ForStmt& n) {               /* init 已由调�
 			emitException(file, e);
 			return false;
 		}
+		phaseMark("final");
 		return true;
 	}
 

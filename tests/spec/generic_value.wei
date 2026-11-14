@@ -1,0 +1,13 @@
+// 值形参特化验收例（蓝图"值形参"行：运行期已知值参与折叠）。
+// scale<N: int> 的值形参 N 在特化期被折叠为字面量：
+//   scale<3>(10) -> N=3 -> 10*3 = 30
+//   scale<5>(10) -> N=5 -> 10*5 = 50
+// 两个值生成两个实例（scale_N3 / scale_N5），机器码不同。
+// 期望 stdout: 30 然后 50，退出码 0。
+create.mod M::scale<N: int>(int x).int {
+    return x * N;
+}
+create.mod Main::main() {
+    do.emit::M::scale<3>(10);
+    do.emit::M::scale<5>(10);
+}

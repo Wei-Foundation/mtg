@@ -300,3 +300,4 @@ bench/compare.sh --iterations 30 --out bench/RESULTS.json
 | 2026-11-08 | 未达标项公开留档，不下调指标 | 可证伪性是这份计划唯一的可信度来源 |
 | 2026-11-14 | 双轨特化先落阶段 1（AOT 分层特化 `wei::spec`），JIT 轨暂缓 | 阶段 1 纯编译期、零 codegen 改动、41/41 零回归；JIT 与 P3「不做 JIT」冲突，须先评审。见 `tests/spec/README.md` |
 | 2026-11-14 | 阶段 2 类型分支折叠改在特化期解析为常量 AST，复用既有常量 if 折叠 | 蓝图原设想 NativeGen 代码生成期打补丁；特化期解析结果等价、风险更低，41/41 零回归，同模板双型折叠出不同分支。见 `tests/spec/generic_branch_fold.wei` |
+| 2026-11-14 | 落地值形参特化 `<N: int>`（整数字面量值实参），非 JIT | 兑现蓝图「值形参」行：特化期已知值参与折叠，Rust const generics 仅编译期常量。41/41 零回归。JIT 主体仍暂缓（P3 冲突）。见 `tests/spec/generic_value.wei` |

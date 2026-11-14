@@ -128,6 +128,7 @@ struct TemplateRegistry {
 		TemplateDecl td;
 		td.qualname = qualname;
 		for (const auto& tp : body.type_params) td.params.push_back({tp});
+		for (const auto& vp : body.value_params) td.value_params.push_back({vp.name, vp.type});
 		td.body = &body;
 		td.template_id = fnv1a(qualname);
 		td.body_hash = hashFuncStructural(body);  /* 轻量结构化指纹，零字符串渲染 */
@@ -496,7 +497,8 @@ inline std::vector<std::unique_ptr<NativeCodeBlock>> g_cacheArena;  /* 拥有占
 inline uint64_t g_specCount = 0;
 
 /* 钩子：与 wei::mono::SpecFn 签名一致。模板 tf 来自 mono::store（稳定存放）。 */
-inline FuncDecl specHook(const FuncDecl& tf, const std::map<std::string, std::string>& m) {
+inline FuncDecl specHook(const FuncDecl& tf, const std::map<std::string, std::string>& m,
+                         const std::vector<int64_t>& vargs) {
 	if (!g_registry.find(tf.name)) g_registry.registerTemplate(tf.name, tf);
 	const TemplateDecl* td = g_registry.find(tf.name);
 
@@ -507,6 +509,8 @@ inline FuncDecl specHook(const FuncDecl& tf, const std::map<std::string, std::st
 		auto it = m.find(p.name);
 		ctx.type_args.push_back(it == m.end() ? std::string() : it->second);
 	}
+	for (size_t i = 0; i < td->value_params.size() && i < vargs.size(); i++)
+		ctx.value_args.push_back(ConstValue::ofInt(vargs[i]));
 
 	/* 形状签名键：结构共享 memo 每次特化新建，复合类型子节点只算一次。 */
 	SpecKey key;

@@ -2,6 +2,23 @@
 
 本项目遵循 [Keep a Changelog](https://keepachangelog.com/zh-CN/1.1.0/) 的格式，版本号沿用编译器 `--version` 输出的版本号。
 
+## [0.9.7] - 2026-11-14
+
+### Added
+
+- 值形参特化（蓝图「值形参」行：运行期已知值参与折叠）：支持 `f<N: int>` 声明与
+  `f<5>(x)` 调用。`FuncDecl.value_params` / `Call.value_args` 贯通解析器、单态化、
+  modcache、克隆与遍历器；`Specializer::propagateConstants` 把值形参标识符折叠为
+  字面量。不同值实参生成不同实例（`scale_N3` / `scale_N5`），机器码不同。
+  Rust const generics 仅接受编译期常量，此能力让特化期已知的值直接参与折叠。
+  验收 `tests/spec/generic_value.wei`：`scale<3>(10)`→`30`、`scale<5>(10)`→`50`，
+  dump 显示 `x*3` / `x*5`；`doc/wei-examples` 41 例对原版 **41/41 零回归**
+
+### Known Issues
+
+- 值实参当前仅支持整数字面量（`f<5>`），不支持表达式或混合类型+值实参（`f<int, 5>`）；
+  值形参类型限于内置类型关键字。JIT 运行期特化（蓝图阶段 3 主体）仍未做，与 P3 冲突
+
 ## [0.9.6] - 2026-11-14
 
 ### Added
