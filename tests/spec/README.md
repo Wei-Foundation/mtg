@@ -1,0 +1,86 @@
+# 双轨特化 · 阶段 1 验收（wei::spec）
+
+关联：`BEYOND-RUST.md`、`src/spec.h`、`src/main.cpp`（`wei::mono` 接入点）。
+状态：阶段 1 已落地并实测通过；阶段 2/3 未做。
+
+## 1. 这一阶段做了什么
+
+把原本内联在 `wei::mono` 的单态化拆成三层可组合结构，为 AOT + JIT 双轨铺路：
+
+| 层 | 结构 | 职责 |
+| --- | --- | --- |
+| 1 | `TemplateRegistry` / `TemplateDecl` | 保留模板 AST，登记 qualname / 形参 / 结构哈希 / 代际 |
+| 2 | `Specializer` | 输入模板 AST + 实参，输出**新 AST**（类型替换 + 值常量传播 + 类型分支打标记） |
+| 3 | `SpecCache` / `SpecKey` / `ShapeSig` | 键 = 模板 id + 类型形状签名 + 值签名 + 代际；LRU 淘汰、按模板失效 |
+
+接入方式：`wei::mono` 暴露函数指针钩子 `g_specFn`，`src/spec.h` 在包含后安装。
+未安装时退回内联 `Subst`，行为与历史逐字节一致。`IfStmt` 增加编译期注解
+`branch_kind` / `type_param_name`，由 `markTypeBranches` 推导。
+
+## 2. 边界（硬性，未越界）
+
+- `Specializer` 输出 `FuncDecl`（新 AST），**不是机器码**；机器码仍由 `NativeGen` 发射。
+- `branch_kind` 只标记、不删分支；阶段 1 后端忽略它，仍按普通 `if` 发射 → **零行为改动**。
+- `branch_kind` 是特化产物而非源码语义，每次特化重新推导，**不持久化进 `.mod`**，
+  故 modcache 编解码未改、`.mod` 格式稳定。
+- 不引入 JIT、不 `mprotect`、不写可执行内存。JIT 轨属阶段 3，且与 `BEYOND-RUST.md`
+  P3「不做 JIT」的现行决策冲突，落地前需另行评审。
+- `SpecCache` 阶段 1 真实参与键控与命中统计，但载荷 `NativeCodeBlock` 尚不含机器码
+  （native 特化属阶段 2）。自检验证的是缓存键控 / LRU / 失效逻辑本身。
+
+## 3. 用例与实测期望
+
+| 文件 | 验证点 | 命令 | 期望 stdout | 退出码 |
+| --- | --- | --- | --- | --- |
+| `generic_id.wei` | 单类型参数特化 | `mtg build generic_id.wei -o a.exe && a.exe` | `42` | 0 |
+| `generic_multi.wei` | 多类型参数 + 多模板 | 同上 | `7` 然后 `99` | 0 |
+| `generic_nested.wei` | 嵌套泛型递归特化 | 同上 | `123` | 0 |
+| `generic_branch.wei` | 分支标记（dump-only） | `WEI_SPEC_DUMP=1 mtg build generic_branch.wei` | dump 含 `[spec] OnTypeParam T` | 构建在类型检查阶段拒（设计内） |
+
+`generic_branch.wei` 在阶段 1 **不能**编译为可运行程序：只标记不折叠，类型检查仍看到
+值位置的 `T`，报「未声明标识符: T」。运行时分支折叠属阶段 2（`NativeGen` 跳板补丁）。
+其验收手段是 dump 对比，不是运行。
+
+## 4. 环境开关
+
+| 变量 | 作用 |
+| --- | --- |
+| `WEI_SPEC_DUMP=1` | 每个特化实例 dump 成 Wei27 源码到 stderr（含分支注解） |
+| `WEI_SPEC_STATS=1` | monomorphize 结束打印注册表 / 缓存统计到 stderr |
+| `WEI_SPEC_SELFTEST=1` | 跑缓存 / 形状签名逻辑自检（命中 / LRU / 失效 / 结构共享） |
+
+## 5. 实测记录（2026-11-14，g++ 16.2.0，win64）
+
+- 构建：`g++ -std=c++26 -O3 -Wl,--no-insert-timestamp -o mtg.exe src/main.cpp` 通过，无警告。
+- 三个运行例 stdout 与退出码均符合 §3 期望。
+- 分支例 dump：`if (T is int) {  /* [spec] OnTypeParam T */` —— 标记正确。
+- 自检：`shape_sig=OK cache_hit=OK lru_evict=OK invalidate=OK (hits=3 misses=2 evictions=1)`。
+- 回归：`doc/wei-examples/` 全 41 例，shipped 与新编译器逐例对比 stdout + 退出码，
+  **41/41 一致，零回归**（含 7 例两边同样构建失败，退出码一致）。
+- 提速：`TemplateRegistry.body_hash` 由 `dumpFuncAsWei` 全量源码渲染改为零渲染的
+  结构化指纹 `hashFuncStructural`（复用 AST 遍历器混合节点类型与关键字段），去掉
+  每个模板一次的 ostringstream 缩进/整数格式化开销。
+- 速度 A/B（`speed_ab_orig_vs_opt.json`，原版 vs 优化版，交替测量 N=30 抵消负载漂移）：
+  hello/sum/squares/result-chain/generic-stress 中位数均落在 ~63 ms，B/A 在 0.96–1.01，
+  **差异全在噪声内**。本环境编译时间被 ~63 ms 的 OS 地板（进程启动 + Defender 扫描
+  生成 exe）主导，非编译器算法耗时；故阶段 1 + 提速相对原版**速度中性**，无可测 D1
+  回归。结构化哈希是真实算法改进，量级在 OS 地板之下，不虚报加速。真正的 D1 杠杆
+  （`doBuild` 二次 `generate`）已在 `src/main.cpp` 注释中记载为不可安全改动。
+
+## 6. 复跑
+
+```bash
+# 构建
+g++ -std=c++26 -O3 -Wl,--no-insert-timestamp -o mtg.exe src/main.cpp
+# 运行例
+mtg build tests/spec/generic_id.wei -o a.exe && ./a.exe        # 42
+# 特化 dump + 统计 + 自检
+WEI_SPEC_DUMP=1 WEI_SPEC_STATS=1 WEI_SPEC_SELFTEST=1 \
+  mtg build tests/spec/generic_nested.wei -o b.exe
+```
+
+## 7. 下一阶段（未做）
+
+- 阶段 2：`NativeGen` 据 `branch_kind` 做跳板补丁（代码生成期折叠类型分支），
+  `SpecCache` 载荷接真实机器码。
+- 阶段 3：调用点特化桩 + JIT 轨（需先评审与 P3「不做 JIT」决策的冲突）。

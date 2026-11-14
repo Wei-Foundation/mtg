@@ -2,16 +2,45 @@
 
 本项目遵循 [Keep a Changelog](https://keepachangelog.com/zh-CN/1.1.0/) 的格式，版本号沿用编译器 `--version` 输出的版本号。
 
-## [Unreleased]
+## [0.9.6] - 2026-11-14
 
 ### Added
 
+- 双轨特化·阶段 1（`wei::spec`，[`src/spec.h`](src/spec.h)）：把单态化拆成
+  `TemplateRegistry`（保留模板 AST）/ `Specializer`（输出特化**新 AST**：类型替换 +
+  值常量传播 + 类型分支打标记）/ `SpecCache`（键 = 模板 id + 类型形状签名 + 值签名 +
+  代际，LRU 淘汰、按模板失效）三层。`ShapeSig` 结构共享、复用 `weiTypeCodeOf` 编码。
+  `wei::mono` 经函数指针钩子 `g_specFn` 接入，未安装时退回内联 `Subst`，行为不变。
+  `IfStmt` 增编译期注解 `branch_kind` / `type_param_name`（不持久化进 `.mod`，格式稳定）。
+  新增开关 `WEI_SPEC_DUMP`（特化 AST dump 成 Wei27 源码）/ `WEI_SPEC_STATS`（注册表 /
+  缓存统计）/ `WEI_SPEC_SELFTEST`（缓存 / 签名逻辑自检）。验收见
+  [`tests/spec/`](tests/spec/README.md)：三个运行例 stdout + 退出码实测通过，
+  自检 `shape_sig/cache_hit/lru_evict/invalidate` 全 OK，`doc/wei-examples/` 41 例
+  与 shipped 逐例对比 **41/41 一致、零回归**
 - [`BEYOND-RUST.md`](BEYOND-RUST.md)：超越 Rust 的长期技术计划。明确「不比生态、
   只比六个可度量维度」的边界，给出错误流图（EFG）、区域 + 线性能力令牌、
   零工具链自举、诊断即修复四条不抄 Rust 的技术主线，以及 P0–P5 每期的
   交付物、验收命令、退出条件与「明确不做」清单；所有性能数字一律标 `待测`，
   未达标项必须公开留档，禁止下调指标
 - README 目录、简介与项目结构挂上该计划的入口
+
+### Changed
+
+- 特化层提速：`TemplateRegistry` 的 `body_hash` 改用零字符串渲染的结构化指纹
+  `hashFuncStructural`（复用 AST 遍历器直接混合节点类型与关键字段），取代早期
+  `dumpFuncAsWei` 全量渲染源码再哈希的做法，去掉每个模板一次的 ostringstream
+  缩进/整数格式化开销。`WEI_SPEC_DUMP` 的源码渲染按需保留，不影响默认路径
+- npm 分发包同步：`package.json` 版本 0.9.5 → 0.9.6，`files` 补上 `src/spec.h`
+  （`main.cpp` 已 `#include "spec.h"`，缺它则随包源码无法构建）；`vendor/mtg.exe`
+  重建为含特化层的二进制。公共 npmjs 发布仍由 CI（`publish-npmjs.yml`，OIDC /
+  NPM_TOKEN）在 release 时执行
+
+### Known Issues
+
+- 双轨特化仅完成阶段 1：`branch_kind` 只标记不折叠，含 `if (T is int)` 的模板尚不能
+  编译为可运行程序（类型检查拒值位置的 `T`）；代码生成期分支折叠属阶段 2。
+  `SpecCache` 载荷尚不含机器码（native 特化属阶段 2）。JIT 轨属阶段 3，与
+  `BEYOND-RUST.md` P3「不做 JIT」决策冲突，落地前需另行评审
 
 ---
 

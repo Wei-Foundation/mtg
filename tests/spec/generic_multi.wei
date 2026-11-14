@@ -1,0 +1,10 @@
+create.mod Pair::first<T, U>(T a, U b).T {
+    return a;
+}
+create.mod Box::id<T>(T x).T {
+    return x;
+}
+create.mod Main::main() {
+    do.emit::Pair::first(7, 3.5);
+    do.emit::Box::id(99);
+}

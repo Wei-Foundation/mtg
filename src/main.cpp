@@ -777,6 +777,14 @@ namespace wei::ast {
 		std::vector<Stmt> else_body;
 		int line = 0;
 		int col = 0;
+		/* ── 双轨特化·阶段 1 注解（wei::spec）─────────────────────────────
+		   编译期由 Specializer::markTypeBranches 推导，**不持久化进 .mod**：
+		   它是特化产物而非源码语义，每次特化重新标记，故 modcache 编解码
+		   无需改动、.mod 格式保持稳定。阶段 1 后端忽略它（仍按普通 if 发射），
+		   阶段 2 才由 NativeGen 据此做跳板补丁。 */
+		enum class BranchKind { Normal, OnTypeParam, OnValueParam };
+		BranchKind branch_kind = BranchKind::Normal;
+		std::string type_param_name;   /* OnTypeParam/OnValueParam 时记录形参名 */
 	};
 
 	struct ForStmt {
@@ -3407,6 +3415,8 @@ namespace wei::ast {
 				for (auto& st : n.stmts) c.stmts.push_back(cloneStmtSub(st, m));
 			} else if constexpr (std::is_same_v<T, IfStmt>) {
 				c.line = n.line; c.col = n.col;
+				c.branch_kind = n.branch_kind;
+				c.type_param_name = n.type_param_name;
 				if (n.cond) c.cond = cloneExprSub(*n.cond, m);
 				for (auto& st : n.then_body) c.then_body.push_back(cloneStmtSub(st, m));
 				for (auto& st : n.else_body) c.else_body.push_back(cloneStmtSub(st, m));
@@ -8027,9 +8037,21 @@ namespace wei::midstage {
 	}
 }
 
+/* 双轨特化·阶段 1：wei::spec 的统计入口前向声明（定义在 src/spec.h，
+   于 wei::mono 闭合之后包含）。monomorphize 结束时按 WEI_SPEC_STATS 调用。 */
+namespace wei::spec { void printStats(); void selfTest(); }
+
 namespace wei::mono {
 
 using namespace wei::ast;
+
+/* ── 分层特化接入点（阶段 1）──────────────────────────────────────────────
+   由 wei::spec 在包含后安装。签名 = (模板 AST, 类型形参→实参映射) → 特化实例。
+   未安装（nullptr）时 instantiate 退回内联 Subst，行为与历史逐字节一致；
+   安装后走 Specializer（类型替换 + 值常量传播 + 类型分支打标记），并登记
+   TemplateRegistry / 查询 SpecCache。后端阶段 1 忽略分支注解，故零回归。 */
+using SpecFn = FuncDecl (*)(const FuncDecl&, const std::map<std::string, std::string>&);
+inline SpecFn g_specFn = nullptr;
 
 /* ── AST 遍历 ────────────────────────────────────────────────────────────
    用 std::visit + if constexpr 覆盖全部 variant 分支：
@@ -8301,10 +8323,12 @@ struct Mono {
 		std::map<std::string, std::string> m;
 		for (size_t i = 0; i < tf.type_params.size(); i++) m[tf.type_params[i]] = args[i];
 
-		FuncDecl inst = cloneFunc(tf);
+		/* 阶段 1：装了 wei::spec 钩子就走分层特化（Specializer 输出新 AST，
+		   含类型替换 + 分支标记）；否则退回内联 Subst，保持历史行为。 */
+		FuncDecl inst = g_specFn ? g_specFn(tf, m) : cloneFunc(tf);
 		inst.name = nm;
 		inst.type_params.clear();
-		Subst s; s.m = m; s.func(inst);
+		if (!g_specFn) { Subst s; s.m = m; s.func(inst); }
 		ret_of[nm] = inst.ret_type;
 
 		/* 递归: 实例体内若还调用别的泛型函数，按替换后的类型继续实例化 */
@@ -8412,10 +8436,17 @@ struct Mono {
 bool monomorphize(Program& prog) {
 	Mono mo;
 	mo.prog = &prog;
-	return mo.run();
+	bool ok = mo.run();
+	if (getenv("WEI_SPEC_SELFTEST")) wei::spec::selfTest();
+	if (getenv("WEI_SPEC_STATS")) wei::spec::printStats();
+	return ok;
 }
 
 }  // namespace wei::mono
+
+/* 双轨特化·阶段 1 分层核心。依赖上方 wei::mono 的遍历器/Subst/cloneFunc，
+   故在此包含；包含后即安装 g_specFn 钩子，使单态化走 Specializer。 */
+#include "spec.h"
 /* ═══════════════════════════════════════════════════════════════════════
    预编译模块 (.mod) —— 对齐 C++20 Modules 的 BMI
    ───────────────────────────────────────────────────────────────────────
@@ -23213,9 +23244,18 @@ int main(int argc, char** argv) {
 		    "linux64";
 #endif
 		for (int i = 3; i < argc; i++) {
-			if (std::string(argv[i]) == "-o" && i + 1 < argc) {
+			std::string arg = argv[i];
+			if (arg == "-o") {
+				if (i + 1 >= argc) {
+					wei::front::printError("错误: -o 缺少输出文件路径");
+					return 2;
+				}
 				outExe = argv[++i];
-			} else if (std::string(argv[i]) == "-target" && i + 1 < argc) {
+			} else if (arg == "-target") {
+				if (i + 1 >= argc) {
+					wei::front::printError("错误: -target 缺少目标平台 (win64 / linux64)");
+					return 2;
+				}
 				target_name = argv[++i];
 			}
 			if (std::string(argv[i]) == "-no-opt") opt = false;

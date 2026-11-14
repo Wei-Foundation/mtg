@@ -1,0 +1,9 @@
+create.mod Box::id<T>(T x).T {
+    return x;
+}
+create.mod Wrap::relay<T>(T x).T {
+    return Box::id(x);
+}
+create.mod Main::main() {
+    do.emit::Wrap::relay(123);
+}
