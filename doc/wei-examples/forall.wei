@@ -1,0 +1,7 @@
+create.mod Main::main() {
+    create.int s = 0;
+    forall x in 1..5 {
+        s = s + x;
+    }
+    do.emit::s;
+}

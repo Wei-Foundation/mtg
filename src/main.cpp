@@ -11679,6 +11679,17 @@ namespace {
 			std::map<std::string, uint32_t> part_slot_;
 			std::map<std::string, bool> part_is_str_;
 			std::map<std::string, size_t> func_offsets_;
+			/* 返回类型 / 异步标记索引。原实现每次调用 isDblExpr(Call) /
+			   isStrExpr(Call) 都线性扫一遍 mod_funcs_，并对每个成员现拼
+			   "Mod::member" 字符串 —— 1500 个成员 × 1500 次调用是 O(n²)，
+			   实测占代码生成的大头。索引在每次 generate() 开头重建。
+			   语义与旧的线性扫描一致：funcs_ 中先出现的同名函数优先；
+			   mod_funcs_ 按"任一匹配为 true"处理限定名与模块名。 */
+			std::unordered_map<std::string, bool> ret_double_index_;
+			std::unordered_map<std::string, bool> ret_string_index_;
+			std::unordered_map<std::string, bool> async_index_;
+			std::unordered_map<const FuncDecl*, std::string> qualname_index_;
+			void build_func_index();
 
 
 			std::vector<FuncDecl*> funcs_;   /* 所有函数声??(??funcReturnsDouble 查询返回类型) */
@@ -11819,7 +11830,8 @@ namespace {
 			void emit_sar_imm8(int r, int n);
 			void emit_setcc(int cc, int r);
 			void emit_imul1_r(int r);                /* rdx:rax = rax * r (有符号) */
-			void emit_divmod_const(int64_t cst, bool want_rem);
+			void emit_divmod_const(int64_t cst, bool want_rem, bool dividend_nonneg = false,
+			                       wei_i128 dividend_hi = wei_i128(INT64_MAX));
 			bool emit_pow2_mod(int64_t cst);
 			size_t rt_co_switch_off_ = 0;
 			size_t panic_contract_off_ = 0;
@@ -11868,6 +11880,10 @@ namespace {
 			std::vector<PEPatch> pe_fmt_patches_;
 			size_t entry_main_call_pos_ = 0;
 			size_t entry_exit_call_pos_ = 0;
+			/* 入口桩里"退出前泄漏检查"的 call 位置。入口桩在运行时桩之前发射，
+			   此时 rt_leak_off_ 还是 0；单遍模式下没有第二遍重发，故记下位置
+			   在 generate() 尾部回填。 */
+			size_t entry_leak_call_pos_ = 0;
 
 			/* ── 运行时内存管理 ──
 			   保留全局槽位: heap_ptr / heap_end / stack_canary，其后是
@@ -12018,6 +12034,15 @@ namespace {
 		bool addOvfFree(const Expr& lhs, int64_t c) const {
 			auto* id = std::get_if<Ident>(&lhs);
 			if (!id) return false;
+			/* 循环级归纳区间: 最精确, 且已由 proveLoopRanges 证明 */
+			{
+				auto lr = loop_ranges_.find(id->name);
+				if (lr != loop_ranges_.end() && lr->second.bounded) {
+					wei_i128 mn = lr->second.lo + wei_i128(c);
+					wei_i128 mx = lr->second.hi + wei_i128(c);
+					return mn >= wei_i128(INT64_MIN) && mx <= wei_i128(INT64_MAX);
+				}
+			}
 			/* D1: 取模归纳变量恒在 [0,C)，加 adv(<C) 后 < 2C。
 			   只要 2C 不超过 INT64_MAX，这次加法不可能溢出。
 			   这是编译期证明，不是为性能关检查。 */
@@ -12032,11 +12057,21 @@ namespace {
 			if (it == idx_ub_.end()) return false;
 			int64_t ub = it->second;
 			if (ub <= 0) return false;
-			/* ub-1 + c 用 128 位验算，避免判定本身溢出 */
-			wei_i128 mx = wei_i128(ub - 1) + wei_i128(c);
-			return mx <= wei_i128(INT64_MAX);
+			/* 归纳变量在体尾可能已自增到 ub（见 rngOf 注释），
+			   故上界取 ub 而非 ub-1，宁保守勿漏判。 */
+			wei_i128 mn = wei_i128(c);
+			wei_i128 mx = wei_i128(ub) + wei_i128(c);
+			return mn >= wei_i128(INT64_MIN) && mx <= wei_i128(INT64_MAX);
 		}
 		bool addOvfFreeVar(const std::string& nm, int64_t c) const {
+			{
+				auto lr = loop_ranges_.find(nm);
+				if (lr != loop_ranges_.end() && lr->second.bounded) {
+					wei_i128 mn = lr->second.lo + wei_i128(c);
+					wei_i128 mx = lr->second.hi + wei_i128(c);
+					return mn >= wei_i128(INT64_MIN) && mx <= wei_i128(INT64_MAX);
+				}
+			}
 			{
 				auto mit = mod_iv_bounds_.find(nm);
 				if (mit != mod_iv_bounds_.end() && mit->second > 0) {
@@ -12048,8 +12083,9 @@ namespace {
 			if (it == idx_ub_.end()) return false;
 			int64_t ub = it->second;
 			if (ub <= 0) return false;
-			wei_i128 mx = wei_i128(ub - 1) + wei_i128(c);
-			return mx <= wei_i128(INT64_MAX);
+			wei_i128 mn = wei_i128(c);
+			wei_i128 mx = wei_i128(ub) + wei_i128(c);
+			return mn >= wei_i128(INT64_MIN) && mx <= wei_i128(INT64_MAX);
 		}
 			/* ── IR 路径 ── */
 			int ir_build_expr(IRFunc& f, Expr& e, bool& ok);
@@ -12233,6 +12269,15 @@ namespace {
 			Leaf leafOf(Expr& e);
 			Rng  rngOf(const Expr& e);
 			Rng  rngOfBin(const Binary& b);
+			/* 循环级区间证明: 若循环体内唯一改写 v 的语句是 `v = E % C`
+			   (C 为正常量, E 可证非负), 且进入循环时 v 的初值已知落在
+			   [0,C), 则每次到达循环头/体时 v 都落在 [0,C). 归纳法可证,
+			   不是猜测 —— 证明失败一律不登记。 */
+			std::map<std::string, Rng> proveLoopRanges(WhileStmt& w);
+			std::map<std::string, Rng> loop_ranges_;
+			/* 循环内常量除法/取模用到的魔数与除数, 由提升路径预装到
+			   callee-saved 寄存器, 避免每轮 movabs/立即数装载。 */
+			std::map<int64_t, int> hoisted_const_;
 			bool ovfProven(Binary& n);
 			bool mustOverflow(const Expr& e);                    /* 区间完全超出 int64 → 必然溢出 */
 			bool mustBeOOB(const Expr& idx, int64_t len);         /* 区间完全落在 [0,len) 之外 → 必然越界 */
@@ -12381,31 +12426,44 @@ struct LoopOptimizer {
 		return globals_[name];
 	}
 
-	/* ── 表达式是否为 double 语境 (轻量推断: 字面??已声明的 double 变量/其算术组?? ── */
-	bool NativeGen::funcReturnsDouble(const std::string& name) const {
-		for (auto* f : funcs_) {
-			if (f->name == name) return (f->ret_type == "double" || f->ret_type == "浮点");
-		}
+	/* ── 函数元数据索引 ────────────────────────────────────────────────────
+	   代码生成期会反复询问"这个调用返回 double / string / 是否 async"。
+	   旧实现每次都扫 funcs_ / mod_funcs_，模块成员多时退化为 O(n²)，
+	   且每个成员都要现拼 "Mod::member" 字符串。这里一次性建表。 */
+	void NativeGen::build_func_index() {
+		ret_double_index_.clear();
+		ret_string_index_.clear();
+		async_index_.clear();
+		qualname_index_.clear();
 		for (auto& me : mod_funcs_) {
 			if (!me.fn) continue;
-			if (me.mod->name + "::" + me.fn->name == name
-			        && (me.fn->ret_type == "double" || me.fn->ret_type == "浮点")) return true;
-			if (me.mod->name == name
-			        && (me.fn->ret_type == "double" || me.fn->ret_type == "浮点")) return true;
+			std::string qname = me.mod->name + "::" + me.fn->name;
+			qualname_index_[me.fn] = qname;
+			bool isDbl = (me.fn->ret_type == "double" || me.fn->ret_type == "浮点");
+			/* 限定名与模块名：旧实现是"任一成员为 true 即 true"，
+			   因此只插入 true。emplace 保留先出现的值，与首个匹配一致。 */
+			if (isDbl) {
+				ret_double_index_.emplace(qname, true);
+				ret_double_index_.emplace(me.mod->name, true);
+			}
+			if (isTextTypeName(me.fn->ret_type)) {
+				ret_string_index_.emplace(qname, true);
+				ret_string_index_.emplace(me.mod->name, true);
+			}
+			/* async 旧实现也是首个匹配优先，保留先出现的值。 */
+			async_index_.emplace(me.fn->name, me.fn->is_async);
 		}
-		return false;
+	}
+
+	/* ���─ 表达式是否为 double 语境 (轻量推断: 字面??已声明的 double 变量/其算术组?? ── */
+	bool NativeGen::funcReturnsDouble(const std::string& name) const {
+		auto it = ret_double_index_.find(name);
+		return it != ret_double_index_.end() && it->second;
 	}
 
 	bool NativeGen::funcReturnsString(const std::string& name) const {
-		for (auto* f : funcs_) {
-			if (f->name == name && isTextTypeName(f->ret_type)) return true;
-		}
-		for (auto& me : mod_funcs_) {
-			if (!me.fn) continue;
-			if (me.mod->name + "::" + me.fn->name == name && isTextTypeName(me.fn->ret_type)) return true;
-			if (me.mod->name == name && isTextTypeName(me.fn->ret_type)) return true;
-		}
-		return false;
+		auto it = ret_string_index_.find(name);
+		return it != ret_string_index_.end() && it->second;
 	}
 
 	bool NativeGen::isDblExpr(const std::unique_ptr<Expr>& e) {
@@ -15774,8 +15832,9 @@ void NativeGen::emit_or_rr(int dst, int src) {
 	c_.u8(static_cast<uint8_t>(0xC0 | ((src & 7) << 3) | (dst & 7)));
 }
 void NativeGen::emit_imul_rr(int dst, int src) {
-	c_.u8(wrex(dst, src)); c_.u8(0x0F); c_.u8(0xAF);
-	c_.u8(static_cast<uint8_t>(0xC0 | ((dst & 7) << 3) | (src & 7)));
+	/* 走统一编码器: 旧实现把 REX.R/REX.B 写反, 源/目的只要有一个是
+	   r8-r15 就会乘错寄存器(实测 imul rax,r14 被编成 imul r8,rsi)。 */
+	c_.imul_r64_rm64(dst, src);
 }
 void NativeGen::emit_mul_r(int r) {          /* rdx:rax = rax * r (无符号) */
 	c_.u8(static_cast<uint8_t>(0x48 | ((r >= 8) ? 1 : 0)));
@@ -16056,9 +16115,38 @@ static bool magic_signed(int64_t d, int64_t& M, int& s) {
 	return (s >= 0 && s < 64);
 }
 
-void NativeGen::emit_divmod_const(int64_t cst, bool want_rem) {
+void NativeGen::emit_divmod_const(int64_t cst, bool want_rem, bool dividend_nonneg, wei_i128 dividend_hi) {
 	/* 入口: rax = 被除数 x,  cst = 编译期常量除数（已确认非 0） */
 	if (want_rem && emit_pow2_mod(cst)) return;
+
+	/* ── 2^k-1 取模: 折叠加法 ──────────────────────────────────────────
+	   C = 2^k-1 时 2^k ≡ 1 (mod C)。若 x ≥ 0 且 x < 2^(2k)-1:
+	       x = hi*2^k + lo  (lo = x & (2^k-1))
+	       x ≡ hi + lo  (mod C)
+	   hi ≤ C、lo ≤ C-1（x 取不到 2^(2k)-1），故 hi+lo ≤ 2C-1，
+	   一次"≥C 则减 C"即得余数（sub 的 CF 正好是 hi+lo < C）。
+	   与魔数乘法相比: 去掉两次 3 周期 imul，全部是 1 周期 ALU；
+	   条件减用 cmov，无分支。常量 C 通常已预装在寄存器里。 */
+	if (want_rem && dividend_nonneg && cst > 1 && cst <= 0x7FFFFFFFLL
+	        && ((cst + 1) & cst) == 0) {
+		int k = 0;
+		for (int64_t t = cst + 1; t > 1; t >>= 1) k++;
+		int64_t limv = INT64_C(1) << (2 * k);          /* k≤31 → 2k≤62 */
+		if (dividend_hi <= wei_i128(limv - 2)) {
+			int creg = 1;
+			auto ch = hoisted_const_.find(cst);
+			if (ch != hoisted_const_.end()) creg = ch->second;
+			else c_.mov_rm64_imm32(1, static_cast<int32_t>(cst));
+			c_.mov64r_rm64(8, 0);                      /* r8 = x */
+			c_.shr_rm64_imm8(0, static_cast<uint8_t>(k)); /* rax = hi */
+			c_.and_r64_rm64(8, creg);                  /* r8 = lo */
+			c_.add_r64_rm64(0, 8);                     /* rax = hi+lo */
+			c_.mov64r_rm64(9, 0);
+			c_.sub_r64_rm64(0, creg);                  /* CF=1 表示 hi+lo < C */
+			c_.cmov_r64_rm64(0x2, 0, 9);               /* cmovb rax, r9 */
+			return;
+		}
+	}
 
 	int64_t M = 0; int sh = 0;
 	if (!magic_signed(cst, M, sh)) {                  /* 理论不会发生; 安全兜底 */
@@ -16069,32 +16157,46 @@ void NativeGen::emit_divmod_const(int64_t cst, bool want_rem) {
 		if (want_rem) c_.mov64r_rm64(0, 2);
 		return;
 	}
-	/* rbx 暂存被除数 x: 后面的 imul 要写 rdx, 而 rax 也要腾出来 */
-	c_.push_r(3);
-	c_.mov64r_rm64(3, 0);                             /* rbx = x */
-	c_.mov64r_imm64(1, M);                            /* rcx = M */
-	emit_imul1_r(1);                                  /* rdx:rax = x * M (有符号) */
+	/* x 暂存 r8, 而不再 push/pop rbx:
+	   rbx 是 callee-saved, 循环提升常把它留给变量; 每轮 push/pop 纯属
+	   浪费。求值到此处时只有 rax(被除数)与 rcx(右操作数)活跃, r8 是
+	   调用者保存的临时寄存器, 可以安全借用。 */
+	c_.mov64r_rm64(8, 0);                             /* r8 = x */
+	int mreg = 1;
+	auto mh = hoisted_const_.find(M);
+	if (mh != hoisted_const_.end()) mreg = mh->second;   /* 循环外已预装魔数 */
+	else c_.mov64r_imm64(1, M);                          /* rcx = M */
+	emit_imul1_r(mreg);                               /* rdx:rax = x * M (有符号) */
 	c_.mov64r_rm64(0, 2);                             /* rax = 乘积高 64 位 */
-	if (cst > 0 && M < 0) c_.add_r64_rm64(0, 3);      /* q += x */
-	if (cst < 0 && M > 0) c_.sub_r64_rm64(0, 3);      /* q -= x */
+	if (cst > 0 && M < 0) c_.add_r64_rm64(0, 8);      /* q += x */
+	if (cst < 0 && M > 0) c_.sub_r64_rm64(0, 8);      /* q -= x */
 	if (sh > 0) emit_sar_imm8(0, sh);                 /* q >>= s */
-	/* q += (q < 0 ? 1 : 0) —— 算术右移 63 得 -1/0, 取最低位即 1/0 */
-	c_.mov64r_rm64(2, 0);
-	emit_sar_imm8(2, 63);
-	c_.u8(0x48); c_.u8(0x83); c_.u8(0xE2); c_.u8(1);  /* and rdx, 1 */
-	c_.add_r64_rm64(0, 2);                            /* rax = q */
+	/* q += (q < 0 ? 1 : 0) —— 算术右移 63 得 -1/0, 取最低位即 1/0。
+	   若被除数已证非负且除数为正, 商必然非负, 这一整段修正恒为 0,
+	   可以合法删除(纯编译期证明, 不改变任何输入的语义)。 */
+	if (!(dividend_nonneg && cst > 0)) {
+		c_.mov64r_rm64(2, 0);
+		c_.u8(0x48); c_.u8(0xC1); c_.u8(0xEA); c_.u8(0x3F); /* shr rdx, 63 */
+		c_.add_r64_rm64(0, 2);                        /* rax = q */
+	}
 	if (want_rem) {
 		/* r = x - q*C */
-		if (cst >= INT32_MIN && cst <= INT32_MAX) {
-			c_.mov32r_imm32(1, static_cast<int32_t>(cst));
+		int creg = -1;
+		auto ch = hoisted_const_.find(cst);
+		if (ch != hoisted_const_.end()) creg = ch->second;
+		if (creg >= 0) {
+			emit_imul_rr(0, creg);
+		} else if (cst >= INT32_MIN && cst <= INT32_MAX) {
+			/* C7 /0: 符号扩展 imm32 —— 负除数不能被 mov r32 零扩展毁掉 */
+			c_.mov_rm64_imm32(1, static_cast<int32_t>(cst));
+			emit_imul_rr(0, 1);
 		} else {
 			c_.mov64r_imm64(1, cst);
+			emit_imul_rr(0, 1);
 		}
-		emit_imul_rr(0, 1);                           /* rax = q * C */
 		emit_neg_r(0);                                /* rax = -(q*C) */
-		c_.add_r64_rm64(0, 3);                        /* rax = x - q*C */
+		c_.add_r64_rm64(0, 8);                        /* rax = x - q*C */
 	}
-	c_.pop_r(3);
 }
 
 void NativeGen::emit_co_switch_stub() {
@@ -16140,9 +16242,8 @@ void NativeGen::emit_co_switch_stub() {
 }
 
 bool NativeGen::funcIsAsync(const std::string& callee) const {
-	for (auto* f : funcs_) if (f->name == callee) return f->is_async;
-	for (auto& me : mod_funcs_) if (me.fn && (me.fn->name == callee)) return me.fn->is_async;
-	return false;
+	auto it = async_index_.find(callee);
+	return it != async_index_.end() && it->second;
 }
 
 /* ── co f(args): 生成 thunk + 创建协程，rax = 句柄 ─────────────────────── */
@@ -16603,7 +16704,7 @@ void NativeGen::gen_yield_stmt(wei::ast::YieldStmt& n) {
 						self->gen_expr(*n.lhs);
 						if (op == "+") self->c_.add_r64_rm64(0, self->fast_loop_reg_);
 						else self->c_.sub_r64_rm64(0, self->fast_loop_reg_);
-						self->emit_ovf_check();          /* youfuhao jia/jian yi chu */
+						if (!self->ovfProven(n)) self->emit_ovf_check();
 						return;
 					}
 					auto& rvi = self->resolve_var(rid->name);
@@ -16616,14 +16717,14 @@ void NativeGen::gen_yield_stmt(wei::ast::YieldStmt& n) {
 							self->gen_expr(*n.lhs);
 							if (op == "+") self->c_.add_r64_rm64(0, rit->second);
 							else self->c_.sub_r64_rm64(0, rit->second);
-							self->emit_ovf_check();
+							if (!self->ovfProven(n)) self->emit_ovf_check();
 							return;
 						}
 						int32_t rd = static_cast<int32_t>(-8 * static_cast<int>(rvi.slot + 1));
 						self->gen_expr(*n.lhs);
 						if (op == "+") self->c_.add_r64_memd8(0, 5, rd);
 						else self->c_.sub_r64_memd8(0, 5, rd);
-						self->emit_ovf_check();          /* youfuhao jia/jian yi chu (jubu) */
+						if (!self->ovfProven(n)) self->emit_ovf_check();
 						return;
 					}
 				}
@@ -16638,7 +16739,7 @@ void NativeGen::gen_yield_stmt(wei::ast::YieldStmt& n) {
 									int32_t ld = static_cast<int32_t>(-8 * static_cast<int>(lvi.slot + 1));
 									self->gen_expr(*n.rhs);
 									self->c_.add_r64_memd8(0, 5, ld);
-									self->emit_ovf_check();          /* youfuhao jiafa yi chu (zuoce jubu) */
+									if (!self->ovfProven(n)) self->emit_ovf_check();
 									return;
 								}
 								/* lhs 固定在寄存器时不能走上面的快捷路径:
@@ -16694,11 +16795,29 @@ void NativeGen::gen_yield_stmt(wei::ast::YieldStmt& n) {
 						}
 					}
 				}
+				/* 常量右操作数: 直接装进 rcx, 省掉 push/求值/搬运/pop 四次往返。
+				   常量除/取模更彻底 —— 除数在编译期已消化, 连 rcx 都不需要。 */
+				auto* const_rhs = std::get_if<IntLit>(n.rhs.get());
+				bool const_div = const_rhs && !self->i32_mode_
+				                 && const_rhs->value != 0 && const_rhs->value != -1
+				                 && (op == "/" || op == "%");
 				self->gen_expr(*n.lhs);
-				self->c_.push_r(0);
-				self->gen_expr(*n.rhs);
-				self->c_.mov64r_rm64(1, 0);
-				self->c_.pop_r(0);
+				if (!const_div) {
+					if (const_rhs) {
+						int64_t v = const_rhs->value;
+						if (v >= INT32_MIN && v <= INT32_MAX) {
+							/* C7 /0 符号扩展 —— 负常量不能用 mov r32 零扩展 */
+							self->c_.mov_rm64_imm32(1, static_cast<int32_t>(v));
+						} else {
+							self->c_.mov64r_imm64(1, v);
+						}
+					} else {
+						self->c_.push_r(0);
+						self->gen_expr(*n.rhs);
+						self->c_.mov64r_rm64(1, 0);
+						self->c_.pop_r(0);
+					}
+				}
 				/* C1: i32 模式走独立的 32 位编码（无 REX.W）。
 				   溢出判定用同一个 jo —— OF 是按实际操作数宽度置位的，
 				   32 位加法溢出时同样会置 OF，语义与 C 的 int 一致。 */
@@ -16734,13 +16853,13 @@ void NativeGen::gen_yield_stmt(wei::ast::YieldStmt& n) {
 				}
 				if (op == "+") {
 					self->c_.add_r64_rm64(0, 1);
-					self->emit_ovf_check();          /* 有符号加法溢出 */
+					if (!self->ovfProven(n)) self->emit_ovf_check();  /* 有符号加法溢出 */
 				} else if (op == "-") {
 					self->c_.sub_r64_rm64(0, 1);
-					self->emit_ovf_check();          /* 有符号减法溢出 */
+					if (!self->ovfProven(n)) self->emit_ovf_check();  /* 有符号减法溢出 */
 				} else if (op == "*") {
 					self->c_.imul_r64_rm64(0, 1);
-					self->emit_ovf_check();          /* 有符号乘法溢出 */
+					if (!self->ovfProven(n)) self->emit_ovf_check();  /* 有符号乘法溢出 */
 				} else if (op == "&") {
 					self->c_.and_r64_rm64(0, 1);
 				} else if (op == "|") {
@@ -16762,8 +16881,8 @@ void NativeGen::gen_yield_stmt(wei::ast::YieldStmt& n) {
 					   循环里的 % 和 / 从"几十周期"降到"几个周期"。 */
 					int64_t dc = 0;
 					bool dc_ok = false;
-					if (auto* dp = std::get_if<IntLit>(n.rhs.get())) {
-						dc = dp->value;
+					if (const_rhs) {
+						dc = const_rhs->value;
 						dc_ok = (dc != 0 && dc != -1);
 					}
 					/* ── D1: x / 2^k 强度削减（4 条指令，16 条 → 4 条）───
@@ -16803,7 +16922,13 @@ void NativeGen::gen_yield_stmt(wei::ast::YieldStmt& n) {
 						}
 					}
 					if (dc_ok) {
-						self->emit_divmod_const(dc, op == "%");
+						/* 被除数区间已证非负 → 商非负 → 跳过符号修正。
+						   同时把上界交给 emit_divmod_const: 2^k-1 取模的
+						   折叠路径只在 x < 2^(2k) 时成立。 */
+						Rng lr = self->rngOf(*n.lhs);
+						bool nonneg = lr.bounded && lr.ok && lr.lo >= 0;
+						wei_i128 hi = (lr.bounded && lr.ok) ? lr.hi : wei_i128(INT64_MAX);
+						self->emit_divmod_const(dc, op == "%", nonneg, hi);
 					} else {
 						self->emit_div_check(1);
 						self->c_.cqo();
@@ -17397,6 +17522,14 @@ void NativeGen::gen_yield_stmt(wei::ast::YieldStmt& n) {
 							int tgt = -1;
 							auto it = self->loop_reg_vars_.find(vi.slot);
 							if (it != self->loop_reg_vars_.end()) tgt = it->second;
+							/* 函数级驻留(pinned_)与快循环变量同样可以原地累加：
+							   否则 `i = i + 1` 会退化成 lea+mov 两条搬运。 */
+							if (tgt < 0 && !self->fast_loop_var_.empty() && n.name == self->fast_loop_var_)
+								tgt = self->fast_loop_reg_;
+							if (tgt < 0) {
+								auto pit = self->pinned_.find(vi.slot);
+								if (pit != self->pinned_.end()) tgt = pit->second;
+							}
 							if (tgt >= 0) {
 								auto* rip = std::get_if<IntLit>(bin->rhs.get());
 								if (rip && rip->value >= INT32_MIN && rip->value <= INT32_MAX) {
@@ -17906,6 +18039,12 @@ void NativeGen::gen_yield_stmt(wei::ast::YieldStmt& n) {
 				int lreg = 0;
 				auto it = self->loop_reg_vars_.find(lvi.slot);
 				if (it != self->loop_reg_vars_.end()) lreg = it->second;
+				if (lreg == 0 && !self->fast_loop_var_.empty() && lid->name == self->fast_loop_var_)
+					lreg = self->fast_loop_reg_;
+				if (lreg == 0) {
+					auto pit = self->pinned_.find(lvi.slot);
+					if (pit != self->pinned_.end()) lreg = pit->second;
+				}
 				if (auto* ip = std::get_if<IntLit>(bin->rhs.get())) {
 					if (ip->value < INT32_MIN || ip->value > INT32_MAX) return false;
 					if (lreg != 0) self->c_.cmp_rm64_imm32(lreg, static_cast<int32_t>(ip->value));
@@ -17918,12 +18057,19 @@ void NativeGen::gen_yield_stmt(wei::ast::YieldStmt& n) {
 					if (!rid) return false;
 					auto& rvi = self->resolve_var(rid->name);
 					auto rit = self->loop_reg_vars_.find(rvi.slot);
+					int rreg = (rit != self->loop_reg_vars_.end()) ? rit->second : -1;
+					if (rreg < 0 && !self->fast_loop_var_.empty() && rid->name == self->fast_loop_var_)
+						rreg = self->fast_loop_reg_;
+					if (rreg < 0) {
+						auto pit = self->pinned_.find(rvi.slot);
+						if (pit != self->pinned_.end()) rreg = pit->second;
+					}
 					if (lreg != 0) {
-						if (rit != self->loop_reg_vars_.end()) self->c_.cmp_r64_rm64(lreg, rit->second);
+						if (rreg >= 0) self->c_.cmp_r64_rm64(lreg, rreg);
 						else self->c_.cmp_r64_memd8(lreg, 5, static_cast<int32_t>(-8 * static_cast<int>(rvi.slot + 1)));
 					} else {
 						self->c_.mov64r_memd8(0, 5, static_cast<int32_t>(-8 * static_cast<int>(lvi.slot + 1)));
-						if (rit != self->loop_reg_vars_.end()) self->c_.cmp_r64_rm64(0, rit->second);
+						if (rreg >= 0) self->c_.cmp_r64_rm64(0, rreg);
 						else self->c_.cmp_r64_memd8(0, 5, static_cast<int32_t>(-8 * static_cast<int>(rvi.slot + 1)));
 					}
 				}
@@ -18373,6 +18519,74 @@ void NativeGen::gen_yield_stmt(wei::ast::YieldStmt& n) {
 					self->loop_reg_vars_[vi.slot] = avail[ri];
 					ri++;
 				}
+				/* ── 循环内常量除法: 把魔数与除数预装到空闲的
+				   callee-saved 寄存器 ──
+				   否则每轮都要 movabs 10 字节 + mov imm。这些寄存器
+				   (r12-r14/rbx) 不在表达式求值的临时集合里，跨普通
+				   调用也不会被破坏。只在提升变量不超过 2 个、且确实
+				   有空闲寄存器时启用；装不下就保持原路径。 */
+				struct HoistGuard {
+					NativeGen* g; std::map<int64_t,int> old;
+					HoistGuard(NativeGen* g_, const std::map<int64_t,int>& o) : g(g_), old(o) {}
+					~HoistGuard() { g->hoisted_const_ = old; }
+				} hguard(self, self->hoisted_const_);
+				{
+					std::set<int> usedRegs;
+					for (auto& kv : self->loop_reg_vars_) usedRegs.insert(kv.second);
+					for (auto& kv : self->pinned_) usedRegs.insert(kv.second);
+					std::vector<int> freeRegs;
+					for (int r : {13, 14, 12, 3}) if (!usedRegs.count(r)) freeRegs.push_back(r);
+					std::set<int64_t> hvals;
+					if (!freeRegs.empty() && self->loop_reg_vars_.size() <= 2) {
+						std::function<void(const Expr&)> hwalk;
+						std::function<void(const std::vector<Stmt>&)> hwalkBody =
+						    [&](const std::vector<Stmt>& v) {
+							for (auto& st : v) {
+								if (auto* as = std::get_if<AssignStmt>(&st)) {
+									if (as->value) hwalk(*as->value);
+								} else if (auto* vd = std::get_if<VarDecl>(&st)) {
+									if (vd->init) hwalk(*vd->init);
+								} else if (auto* ifs = std::get_if<IfStmt>(&st)) {
+									hwalkBody(ifs->then_body); hwalkBody(ifs->else_body);
+								}
+							}
+						};
+						hwalk = [&](const Expr& e) {
+							if (auto* b = std::get_if<Binary>(&e)) {
+								if ((b->op == "/" || b->op == "%") && b->rhs) {
+									if (auto* il = std::get_if<IntLit>(b->rhs.get())) {
+										int64_t c = il->value;
+										/* 2 的幂取模走位运算路径, 无需魔数 */
+										bool pow2 = (c > 1 && (c & (c - 1)) == 0);
+										if (c != 0 && c != -1 && !pow2) {
+											int64_t M = 0; int sh2 = 0;
+											if (magic_signed(c, M, sh2)) {
+												hvals.insert(M); hvals.insert(c);
+											}
+										}
+									}
+								}
+								if (b->lhs) hwalk(*b->lhs);
+								if (b->rhs) hwalk(*b->rhs);
+							} else if (auto* u = std::get_if<Unary>(&e)) {
+								if (u->operand) hwalk(*u->operand);
+							} else if (auto* c = std::get_if<Call>(&e)) {
+								for (auto& a : c->args) if (a) hwalk(*a);
+								for (auto& a : c->value_args) if (a) hwalk(*a);
+							} else if (auto* ix = std::get_if<IndexExpr>(&e)) {
+								if (ix->idx) hwalk(*ix->idx);
+							}
+						};
+						hwalkBody(n.body);
+					}
+					size_t hi = 0;
+					for (int64_t v : hvals) {
+						if (hi >= freeRegs.size()) break;
+						self->c_.mov64r_imm64(freeRegs[hi], v);
+						self->hoisted_const_[v] = freeRegs[hi];
+						hi++;
+					}
+				}
 				size_t start = self->c_.pos();
 				int jmp_exit = 0;
 				if (!emit_cond_jump(*n.cond, jmp_exit)) {
@@ -18433,16 +18647,26 @@ void NativeGen::gen_yield_stmt(wei::ast::YieldStmt& n) {
 				int64_t ub_val = 0;
 				{
 					auto* cb = std::get_if<Binary>(n.cond.get());
-					if (cb && cb->op == "<") {
+					if (cb && (cb->op == "<" || cb->op == "<=")) {
+						/* 统一成"排他上界": i < K → ub=K; i <= K → ub=K+1。
+						   这样 rngOf(i) 给 [0,ub] 对自增后的值也保守成立。 */
+						const bool incl = (cb->op == "<=");
 						auto* l = std::get_if<Ident>(cb->lhs.get());
 						if (l) {
 							if (auto* r = std::get_if<IntLit>(cb->rhs.get())) {
-								if (r->value > 0) { ub_var = l->name; ub_val = r->value; have_ub = true; }
+								if (r->value > 0 && (!incl || r->value < INT64_MAX)) {
+									ub_var = l->name;
+									ub_val = incl ? r->value + 1 : r->value;
+									have_ub = true;
+								}
 							} else if (auto* rv = std::get_if<Ident>(cb->rhs.get())) {
 								/* 常量传播: 变量有已知常量值则用它当上界 */
 								auto kc = self->known_const_.find(rv->name);
-								if (kc != self->known_const_.end() && kc->second > 0) {
-									ub_var = l->name; ub_val = kc->second; have_ub = true;
+								if (kc != self->known_const_.end() && kc->second > 0
+								        && (!incl || kc->second < INT64_MAX)) {
+									ub_var = l->name;
+									ub_val = incl ? kc->second + 1 : kc->second;
+									have_ub = true;
 								}
 							}
 						}
@@ -18470,6 +18694,17 @@ void NativeGen::gen_yield_stmt(wei::ast::YieldStmt& n) {
 					NativeGen* g; std::string v; bool on;
 					~UbGuard() { if (on) g->dropIdxUB(v); }
 				} ubg{self, ub_var, have_ub};
+				/* 循环级取模区间: 必须在 idx_ub_ 登记之后证明（E 里可能
+				   用到归纳变量 i），在整个循环生成期间有效。 */
+				auto provedRanges = self->proveLoopRanges(n);
+				struct LoopRngGuard {
+					NativeGen* g; std::map<std::string, NativeGen::Rng> old;
+					LoopRngGuard(NativeGen* g_, const std::map<std::string, NativeGen::Rng>& v)
+					    : g(g_), old(g_->loop_ranges_) {
+						for (auto& kv : v) g->loop_ranges_[kv.first] = kv.second;
+					}
+					~LoopRngGuard() { g->loop_ranges_ = old; }
+				} lrng{self, provedRanges};
 				if (self->bodyHasJump(n.body)) { /* 含 break/continue: 走通用路径 */ }
 				else if (self->try_gcd_loop(n)) return;
 				/* 宽算术模式下跳过闭式解与寄存器驻留: 它们按 64 位公式直接
@@ -20146,6 +20381,69 @@ void NativeGen::gen_yield_stmt(wei::ast::YieldStmt& n) {
 		return result;
 	}
 
+	/* ── 循环级取模区间证明 ─────────────────────────────────────────────
+	   目标形态: while (...) { ...; v = E % C; ... } (C > 0 常量)
+	   若:
+	     ① v 在本循环体内只被这一条顶层赋值改写;
+	     ② 进入循环前 v 未被赋值, 且初值是已知常量 k ∈ [0,C);
+	     ③ 在假设 v ∈ [0,C-1] 下, E 的区间可算且有下界 ≥ 0、中间结果不溢出;
+	   则每次求值 v 时 v 都落在 [0,C-1] (归纳法: 初值在范围内; E≥0 且 C>0
+	   保证新值 E%C ∈ [0,C-1])。
+	   这不是"猜一个范围", 三条前提缺一不可; 任何一条不成立就不登记,
+	   后续仍按原路径做完整溢出检查。 */
+	std::map<std::string, NativeGen::Rng> NativeGen::proveLoopRanges(WhileStmt& w) {
+		std::map<std::string, Rng> out;
+		static bool off = getenv("WEI_NO_LOOP_RANGE") != nullptr;
+		if (off || !w.cond) return out;
+		auto pw = loop_pre_writes_.find(&w);
+		if (pw == loop_pre_writes_.end()) return out;      /* 无法证明循环前未改写 → 放弃 */
+		/* 循环体只允许赋值 / if / 纯声明。调用、嵌套循环、块、跳转、
+		   指针写一律拒绝 —— 它们都可能让"每次迭代必执行该赋值"失效。 */
+		std::map<std::string, int> writes;
+		bool bad = false;
+		std::function<void(const std::vector<Stmt>&)> scan = [&](const std::vector<Stmt>& v) {
+			for (auto& st : v) {
+				if (bad) return;
+				if (auto* as = std::get_if<AssignStmt>(&st)) {
+					if (as->target || !as->value || !weiExprPure(*as->value)) { bad = true; return; }
+					writes[as->name]++;
+				} else if (auto* ifs = std::get_if<IfStmt>(&st)) {
+					if (!ifs->cond || !weiExprPure(*ifs->cond)) { bad = true; return; }
+					scan(ifs->then_body); scan(ifs->else_body);
+				} else if (auto* vd = std::get_if<VarDecl>(&st)) {
+					if (vd->array_len > 0 || (vd->init && !weiExprPure(*vd->init))) { bad = true; return; }
+					writes[vd->name]++;
+				} else { bad = true; return; }
+			}
+		};
+		scan(w.body);
+		if (bad) return out;
+		for (auto& st : w.body) {
+			auto* as = std::get_if<AssignStmt>(&st);
+			if (!as || as->target || !as->value) continue;   /* 只认顶层赋值: if 内可能不执行 */
+			if (writes[as->name] != 1) continue;
+			if (pw->second.count(as->name)) continue;         /* 循环前被改写过 → 初值不可信 */
+			auto* b = std::get_if<Binary>(as->value.get());
+			if (!b || b->op != "%" || !b->lhs) continue;
+			auto* cst = std::get_if<IntLit>(b->rhs.get());
+			if (!cst || cst->value <= 0) continue;
+			int64_t C = cst->value;
+			auto kc = known_const_.find(as->name);
+			if (kc == known_const_.end() || kc->second < 0 || kc->second >= C) continue;
+			Rng assumed;
+			assumed.lo = 0; assumed.hi = C - 1; assumed.bounded = true; assumed.ok = true;
+			bool had = loop_ranges_.count(as->name) != 0;
+			Rng oldv; if (had) oldv = loop_ranges_[as->name];
+			loop_ranges_[as->name] = assumed;                 /* 归纳假设 */
+			Rng r = rngOf(*b->lhs);
+			if (had) loop_ranges_[as->name] = oldv; else loop_ranges_.erase(as->name);
+			if (!r.bounded || !r.ok || r.lo < 0) continue;
+			out[as->name] = assumed;
+			proofNote("取模赋值的结果恒在 [0,C)", as->line);
+		}
+		return out;
+	}
+
 	/* ── C1 · 位宽体系：表达式宽度推导 ────────────────────────────────────
 	   宽度只能来自"能静态确定"的来源: 已声明变量的类型。字面量没有自己的
 	   宽度（它会被上下文决定），一元运算沿用操作数，二元取左右中较宽的一侧。
@@ -20522,6 +20820,9 @@ NativeGen::Rng NativeGen::rngOf(const Expr& e) {
 		return r;
 	}
 	if (auto* id = std::get_if<Ident>(&e)) {
+		/* 循环级区间优先: 它来自归纳证明, 比条件上界更精确 */
+		auto lrit = loop_ranges_.find(id->name);
+		if (lrit != loop_ranges_.end()) return lrit->second;
 		auto it = idx_ub_.find(id->name);
 		if (it != idx_ub_.end() && it->second > 0) { r.lo = 0; r.hi = it->second; r.bounded = true; r.ok = true; }
 		/* 取模归纳变量: 恒在 [0,C)（见 mod_iv_bounds_ 注释） */
@@ -21031,6 +21332,7 @@ bool NativeGen::emit_for_rotated(ForStmt& n) {               /* init 已由调�
 		/* D1: 收集数组元素区间与变量初值，供循环级溢出证明使用。
 		   每遍 generate 都重算（清干净，避免跨函数/跨遍串味）。 */
 		arr_elem_bounds_.clear(); var_init_const_.clear(); loop_pre_writes_.clear();
+		loop_ranges_.clear(); hoisted_const_.clear();
 		active_ovf_free_vars_.clear(); suppress_ovf_ = false;
 		collectArrayBounds(f.body);
 		/* 展开仍只在第一遍做: AST 改写做两遍会让 body 指数膨胀 */
@@ -21231,6 +21533,7 @@ bool NativeGen::emit_for_rotated(ForStmt& n) {               /* init 已由调�
 		labels_.clear();
 		data_area_ = 0;
 		entry_off_ = 0;
+		entry_leak_call_pos_ = 0;
 		heap_addr_patches_.clear();
 		canary_active_ = false;
 		/* 保留槽位: 0=heap_ptr, 1=heap_end, 2=stack_canary，
@@ -21335,6 +21638,7 @@ bool NativeGen::emit_for_rotated(ForStmt& n) {               /* init 已由调�
 		for (auto& me : mod_funcs_) {
 			funcs_.push_back(me.fn);
 		}
+		build_func_index();
 		if (!main_func) {
 			throw std::runtime_error("JIT: 未找到主函数 (create.mod 名字::main())");
 		}
@@ -21457,12 +21761,8 @@ bool NativeGen::emit_for_rotated(ForStmt& n) {               /* init 已由调�
 		for (auto* f : funcs_) {
 			if (f == main_func) continue;
 			cur_qualname_.clear();
-			for (auto& me : mod_funcs_) {
-				if (me.fn == f) {
-					cur_qualname_ = me.mod->name + "::" + f->name;
-					break;
-				}
-			}
+			auto qit = qualname_index_.find(f);
+			if (qit != qualname_index_.end()) cur_qualname_ = qit->second;
 			locals_.clear();
 			max_locals_ = 0;
 			for (auto& p : f->params) {
@@ -21486,6 +21786,9 @@ bool NativeGen::emit_for_rotated(ForStmt& n) {               /* init 已由调�
 		ScanVars sv_main{this};
 		for (auto& s : main_func->body) sv_main.scan_stmt(s);
 		entry_off_ = c_.pos();  /* record main's entry offset before gen_func */
+		if (getenv("WEI_DBG_ENTRY"))
+			std::fprintf(stderr, "[entry] pass=%d set entry_off=%zu main_func=%s\n",
+			             gen_pass_, entry_off_, main_func->name.c_str());
 		gen_func(*main_func);
 
 		/* Now data area starts after all code */
@@ -21588,7 +21891,16 @@ bool NativeGen::emit_for_rotated(ForStmt& n) {               /* init 已由调�
 			int64_t main_target = static_cast<int64_t>(entry_off_);
 			int64_t main_from = static_cast<int64_t>(entry_main_call_pos_) + 5;
 			int32_t main_disp = static_cast<int32_t>(main_target - main_from);
+			if (getenv("WEI_DBG_ENTRY"))
+				std::fprintf(stderr, "[entry] pass=%d main_func=%s entry_off=%zu main_call_pos=%zu disp=%d data_area=%zu\n",
+				             gen_pass_, main_func ? main_func->name.c_str() : "(null)",
+				             entry_off_, entry_main_call_pos_, (int)main_disp, data_area_);
 			c_.patch_u32(entry_main_call_pos_ + 1, static_cast<uint32_t>(main_disp));
+			if (entry_leak_call_pos_) {
+				int32_t leak_disp = static_cast<int32_t>(static_cast<int64_t>(rt_leak_off_) -
+				                                         static_cast<int64_t>(entry_leak_call_pos_ + 5));
+				c_.patch_u32(entry_leak_call_pos_ + 1, static_cast<uint32_t>(leak_disp));
+			}
 			if (entry_exit_call_pos_) {
 				int32_t exit_disp = static_cast<int32_t>(pe_data_rel_ + exit_iat_off_ - (entry_exit_call_pos_ + 6));
 				c_.patch_u32(entry_exit_call_pos_ + 2, static_cast<uint32_t>(exit_disp));
@@ -21944,6 +22256,7 @@ bool NativeGen::emit_for_rotated(ForStmt& n) {               /* init 已由调�
 			g.c_.u8(0x44);
 			g.c_.u8(0x24);
 			g.c_.u8(0x20);                          /* mov [rsp+0x20], eax */
+			g.entry_leak_call_pos_ = g.c_.pos();
 			g.emit_call_off(g.rt_leak_off_);        /* 退出前泄漏报告 */
 			g.c_.u8(0x8B);
 			g.c_.u8(0x4C);
@@ -22504,6 +22817,7 @@ bool NativeGen::emit_for_rotated(ForStmt& n) {               /* init 已由调�
 			g.c_.u32(0);
 			g.entry_main_call_pos_ = main_call_pos;
 			g.c_.mov64r_rm64(7, 0);                 /* rdi = main 返回值 */
+			g.entry_leak_call_pos_ = g.c_.pos();
 			g.emit_call_off(g.rt_leak_off_);        /* 退出前泄漏报告 */
 			size_t exit_call = g.c_.pos();
 			g.c_.u8(0xE8);

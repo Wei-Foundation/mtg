@@ -34,7 +34,8 @@
   ],
   "scripts": {
     "build:compiler": "node scripts/build.js",
-    "test": "node scripts/smoke.js"
+    "test": "node scripts/smoke.js",
+    "ide": "node ide/server.js"
   },
   "engines": {
     "node": ">=18"

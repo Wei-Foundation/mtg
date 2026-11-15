@@ -2,6 +2,31 @@
 
 本项目遵循 [Keep a Changelog](https://keepachangelog.com/zh-CN/1.1.0/) 的格式，版本号沿用编译器 `--version` 输出的版本号。
 
+## [未发布]
+
+### Changed
+
+- 代码生成改为**单遍**：`doBuild` 不再调用第二次 `generate()`。第一遍按
+  `pe_data_rel_=0` 发射，数据区偏移确定后只回填依赖数据区绝对地址的 disp32
+  （`NativeGen::add_data_reloc` + `Target::addDataRelocDelta`，覆盖 str / str_init /
+  dbl / heap / global_rip / PE IAT / PE fmt / ELF fmt / scanf 与入口退出桩）。
+  循环提升与累加证明的两遍一致性缓存保留；`WEI_CODEGEN_2PASS=1` 可退回双遍做 A/B。
+  hello / sum / squares / result-chain / generic_* 与 1500 函数大文件在 win64、
+  linux64 下均与双遍旧路径**逐字节一致**。
+- 函数返回类型 / async 查询改为 `generate()` 开头建一次索引，消除
+  `funcReturnsDouble` / `funcReturnsString` / `funcIsAsync` 每次调用线性扫描
+  `mod_funcs_` 并现拼 `"Mod::member"` 的 O(n²) 路径；同轮去掉 1500 函数用例中
+  每个函数对 `mod_funcs_` 的线性限定名查找。
+
+### Fixed
+
+- 单遍代码生成的入口桩泄漏检查调用偏移：入口桩早于运行时桩发射，`rt_leak_off_`
+  当时为 0；改为记录 call 位置，在 `generate()` 尾部已知桩偏移后回填。此前单遍
+  产物会跳回代码段开头造成重复输出/死循环。
+- 大文件编译提速：1500 函数用例从约 1.1 s 降至约 0.09 s（`types` 630 ms → 4 ms，
+  `codegen1` 167 ms → 33 ms）。回归：`tests/emit` PASS、`tests/bootstrap` 10/10、
+  `tests/spec` 6/6，win64/linux64 产物逐字节对照通过。
+
 ## [0.9.7] - 2026-11-14
 
 ### Added

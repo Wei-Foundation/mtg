@@ -1,0 +1,7 @@
+create.mod Main::main() {
+    create.int s = 0;
+    for <i>; i <= 1000; i++ {
+        s = s + i;
+    }
+    do.emit::s;
+}

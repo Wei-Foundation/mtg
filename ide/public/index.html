@@ -1,0 +1,246 @@
+<!DOCTYPE html>
+<html lang="zh-CN" data-theme="light">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <title>Wei Studio · 维语言 IDE</title>
+  <link rel="icon" href="/wei.png">
+  <link rel="stylesheet" href="styles.css">
+</head>
+<body>
+<div class="app">
+
+  <!-- ── title bar ── -->
+  <header class="titlebar">
+    <div class="brand">
+      <img src="/wei.png" alt="Wei" class="logo">
+      <span class="brand-name">Wei Studio</span>
+      <span class="brand-tag">维语言集成开发环境</span>
+    </div>
+    <div class="crumb" id="crumb">main.wei</div>
+    <div class="title-actions">
+      <span class="compiler-chip" id="compilerChip" title="点击复制编译器版本">MTG · 检测中</span>
+      <button class="icon-btn" id="btnTheme" title="切换主题">◐</button>
+      <button class="icon-btn" id="btnHelp" title="帮助与快捷键">?</button>
+    </div>
+  </header>
+
+  <!-- ── toolbar ── -->
+  <div class="toolbar">
+    <div class="seg" id="dialectSeg" role="group" aria-label="源码方言">
+      <button data-std="wei27" class="active">Wei 27</button>
+      <button data-std="zh">中文</button>
+      <button data-std="wenyan">文言</button>
+    </div>
+    <span class="sep"></span>
+    <button class="tbtn" id="btnNew" title="新建文件 (Ctrl+N)">＋ 新建</button>
+    <button class="tbtn" id="btnOpen" title="打开文件 (Ctrl+O)">打开</button>
+    <button class="tbtn" id="btnSave" title="保存到工作区 (Ctrl+S)">保存</button>
+    <span class="sep"></span>
+    <button class="tbtn primary" id="btnBuildRun" title="编译并运行 (F5)">▶ <span>编译并运行</span></button>
+    <button class="tbtn" id="btnBuild" title="仅编译 (Ctrl+B)">编译</button>
+    <button class="tbtn" id="btnRun" title="仅运行已有程序 (Ctrl+F5)">运行</button>
+    <button class="tbtn" id="btnVerify" title="按示例清单校验输出">校验示例</button>
+    <span class="grow"></span>
+    <button class="tbtn" id="btnOptions" title="编译器选项">⚙ 选项</button>
+  </div>
+
+  <!-- ── main area ── -->
+  <div class="main">
+    <aside class="sidebar" id="sidebar">
+      <div class="side-tabs">
+        <button data-panel="files" class="active">文件</button>
+        <button data-panel="examples">示例</button>
+        <button data-panel="outline">大纲</button>
+      </div>
+
+      <section class="side-panel active" id="panel-files">
+        <div class="panel-head"><span>工作区 .wei</span><button class="mini" id="btnRefresh" title="刷新">↻</button></div>
+        <div class="tree" id="fileTree"></div>
+        <div class="side-hint">保存后的文件位于<br><code>ide/workspace/</code></div>
+      </section>
+
+      <section class="side-panel" id="panel-examples">
+        <div class="search-box"><input id="exampleSearch" placeholder="搜索 41 个示例…" autocomplete="off"></div>
+        <div class="tree" id="exampleTree"></div>
+        <div class="side-hint">示例来自 <code>doc/wei-examples/</code><br>点击可打开，自动切换方言</div>
+      </section>
+
+      <section class="side-panel" id="panel-outline">
+        <div class="panel-head"><span>模块 / 函数</span></div>
+        <div class="tree" id="outlineTree"></div>
+        <div class="side-hint">点击条目跳到对应行</div>
+      </section>
+
+      <div class="example-card" id="exampleCard" hidden>
+        <div class="ec-title" id="ecTitle">示例</div>
+        <div class="ec-row"><span>方言</span><b id="ecStd">wei27</b></div>
+        <div class="ec-row"><span>预期退出码</span><b id="ecExit">0</b></div>
+        <div class="ec-label">预期输出</div>
+        <pre id="ecExpected"></pre>
+        <button class="tbtn primary full" id="btnVerifyCard">校验此示例</button>
+      </div>
+    </aside>
+
+    <div class="editor-area">
+      <div class="tabs" id="tabs"></div>
+      <div class="editor-shell" id="editorShell">
+        <div class="gutter" id="gutter"><div id="gutterInner"></div></div>
+        <div class="code-wrap" id="codeWrap">
+          <div class="current-line" id="currentLine"></div>
+          <pre class="highlight" id="highlight" aria-hidden="true"></pre>
+          <textarea id="editor" spellcheck="false" autocomplete="off" autocapitalize="off"
+                    wrap="off" placeholder="在这里编写 Wei 源码…"></textarea>
+          <div class="ac" id="ac" hidden></div>
+        </div>
+      </div>
+      <div class="findbar" id="findbar" hidden>
+        <input id="findInput" placeholder="查找…" autocomplete="off">
+        <span id="findCount"></span>
+        <button class="mini" id="findPrev">↑</button>
+        <button class="mini" id="findNext">↓</button>
+        <button class="mini" id="findClose">✕</button>
+      </div>
+    </div>
+  </div>
+
+  <div class="hresizer" id="hResizer" title="拖动调整输出面板高度"></div>
+
+  <!-- ── bottom panel ── -->
+  <section class="bottom" id="bottom">
+    <div class="bottom-tabs">
+      <button data-pane="output" class="active">程序输出 <span class="dot" id="dotOutput" hidden></span></button>
+      <button data-pane="build">编译日志</button>
+      <button data-pane="problems">问题 <span class="count" id="problemCount">0</span></button>
+      <button data-pane="norm">规范化源码</button>
+      <button data-pane="codes">错误码手册</button>
+      <button data-pane="pipeline">编译流程</button>
+      <button data-pane="help">帮助</button>
+      <span class="grow"></span>
+      <button class="mini" id="btnClear" title="清空输出">清空</button>
+      <button class="mini" id="btnCollapse" title="折叠 / 展开">▾</button>
+    </div>
+    <div class="bottom-body">
+      <div class="pane active" id="pane-output">
+        <div class="run-meta" id="runMeta">尚未运行程序。按 <kbd>F5</kbd> 编译并运行。</div>
+        <pre class="out-pre" id="runOutput"></pre>
+        <div class="stdin-row">
+          <label for="stdinInput">标准输入 stdin</label>
+          <input id="stdinInput" placeholder="运行程序时传入（例如 41↵），可留空" autocomplete="off">
+        </div>
+      </div>
+      <div class="pane" id="pane-build">
+        <div class="cmd-line" id="cmdLine">尚未编译。</div>
+        <pre class="out-pre" id="buildLog"></pre>
+      </div>
+      <div class="pane" id="pane-problems"><div class="problems" id="problems"></div></div>
+      <div class="pane" id="pane-norm">
+        <div class="pane-note">方言改写后的 wei27 源码（<code>-emit-norm</code>），用于排查中文 / 文言关键字映射。</div>
+        <pre class="out-pre" id="normCode"></pre>
+      </div>
+      <div class="pane codes-pane" id="pane-codes">
+        <div class="codes-list" id="codesList"></div>
+        <pre class="out-pre" id="explainText">选择一个错误码查看完整说明。</pre>
+      </div>
+      <div class="pane" id="pane-pipeline">
+        <div class="pane-note">一次 <code>mtg build</code> 的 8 个阶段；勾选「--verbose」后可在编译日志里看到实时进度。</div>
+        <pre class="out-pre" id="pipelineText"></pre>
+      </div>
+      <div class="pane help-pane" id="pane-help">
+        <div class="help-grid">
+          <div>
+            <h3>快捷键</h3>
+            <table class="kv">
+              <tr><td><kbd>F5</kbd></td><td>编译并运行</td></tr>
+              <tr><td><kbd>Ctrl</kbd>+<kbd>B</kbd></td><td>仅编译</td></tr>
+              <tr><td><kbd>Ctrl</kbd>+<kbd>F5</kbd></td><td>运行已生成程序</td></tr>
+              <tr><td><kbd>Ctrl</kbd>+<kbd>S</kbd></td><td>保存到工作区</td></tr>
+              <tr><td><kbd>Ctrl</kbd>+<kbd>Space</kbd></td><td>代码补全</td></tr>
+              <tr><td><kbd>Ctrl</kbd>+<kbd>/</kbd></td><td>注释 / 取消注释</td></tr>
+              <tr><td><kbd>Ctrl</kbd>+<kbd>F</kbd></td><td>查找</td></tr>
+              <tr><td><kbd>Tab</kbd> / <kbd>Shift</kbd>+<kbd>Tab</kbd></td><td>缩进 / 反缩进</td></tr>
+            </table>
+          </div>
+          <div>
+            <h3>快速上手</h3>
+            <ol class="steps">
+              <li>在左侧「示例」中挑一个程序，或「新建」写一份 <code>.wei</code>。</li>
+              <li>用顶部三选一切换方言：<b>Wei 27</b> / <b>中文</b> / <b>文言</b>。</li>
+              <li>按 <kbd>F5</kbd>：后端调用 <code>mtg build</code>，再运行生成的原生程序。</li>
+              <li>报错时切到「问题」面板，点击条目可直接跳到出错行列；点错误码能查内置手册。</li>
+              <li>「规范化源码」显示方言改写后的 wei27 文本，便于核对关键字映射。</li>
+            </ol>
+            <h3>编译产物</h3>
+            <p class="muted">源码与可执行文件都写入 <code>ide/workspace/</code>；编译器为仓库根目录的 <code>mtg.exe</code>，全程本机完成，无网络请求。</p>
+          </div>
+        </div>
+      </div>
+    </div>
+  </section>
+
+  <footer class="statusbar">
+    <span class="st-item" id="stStatus"><i class="led"></i> 就绪</span>
+    <span class="st-item" id="stCompiler">MTG</span>
+    <span class="grow"></span>
+    <span class="st-item" id="stStd">方言 Wei 27</span>
+    <span class="st-item" id="stEncoding">UTF-8</span>
+    <span class="st-item" id="stPos">行 1, 列 1</span>
+    <span class="st-item" id="stLines">1 行</span>
+  </footer>
+</div>
+
+<!-- ── dialogs ── -->
+<div class="overlay" id="optionsModal" hidden>
+  <div class="dialog">
+    <div class="dlg-head"><h2>编译选项</h2><button class="mini" data-close>✕</button></div>
+    <div class="dlg-body">
+      <div class="field-row"><label>目标平台</label>
+        <select id="optTarget"><option value="win64">win64（本机可运行）</option><option value="linux64">linux64（生成 ELF，不可本机运行）</option></select>
+      </div>
+      <div class="field-row"><label>检查强度</label>
+        <select id="optCheck">
+          <option value="">standard（默认）</option><option value="-check:none">none</option>
+          <option value="-check:min">min</option><option value="-check:standard">standard</option>
+          <option value="-check:full">full</option>
+        </select>
+      </div>
+      <div class="field-group">
+        <label class="chk"><input type="checkbox" data-flag="--verbose" checked> <span><b>--verbose</b> 打印 8 个编译阶段进度</span></label>
+        <label class="chk"><input type="checkbox" data-flag="-no-opt"> <span><b>-no-opt</b> 关闭编译期优化（闭式解替换等）</span></label>
+        <label class="chk"><input type="checkbox" data-flag="-g"> <span><b>-g</b> 生成调试信息</span></label>
+        <label class="chk"><input type="checkbox" data-flag="-ir"> <span><b>-ir</b> 实验性 IR 后端</span></label>
+        <label class="chk"><input type="checkbox" data-flag="-wide"> <span><b>-wide</b> 128 位宽算术（实验性）</span></label>
+        <label class="chk"><input type="checkbox" data-flag="-no-error-trace"> <span><b>-no-error-trace</b> 关闭 ? 传播链打印</span></label>
+      </div>
+      <p class="dlg-note">固定附加：<code>-no-color</code> 便于解析诊断，<code>-emit-norm</code> 用于「规范化源码」面板。</p>
+    </div>
+    <div class="dlg-foot"><button class="tbtn primary" data-close>完成</button></div>
+  </div>
+</div>
+
+<div class="overlay" id="newModal" hidden>
+  <div class="dialog wide">
+    <div class="dlg-head"><h2>新建 .wei 文件</h2><button class="mini" data-close>✕</button></div>
+    <div class="dlg-body">
+      <div class="field-row"><label>文件名</label><input id="newName" value="untitled.wei" autocomplete="off"></div>
+      <div class="field-row"><label>起始模板</label><span class="muted">选择后自动写入编辑器；方言会随模板切换</span></div>
+      <div class="snippet-grid" id="snippetGrid"></div>
+    </div>
+    <div class="dlg-foot"><button class="tbtn" data-close>取消</button><button class="tbtn primary" id="btnCreate">创建</button></div>
+  </div>
+</div>
+
+<div class="overlay" id="openModal" hidden>
+  <div class="dialog">
+    <div class="dlg-head"><h2>打开文件</h2><button class="mini" data-close>✕</button></div>
+    <div class="dlg-body"><div class="open-list" id="openList"></div></div>
+    <div class="dlg-foot"><button class="tbtn" data-close>取消</button></div>
+  </div>
+</div>
+
+<div class="toast" id="toast" hidden></div>
+
+<script src="wei-lang.js"></script>
+<script src="app.js"></script>
+</body>
+</html>

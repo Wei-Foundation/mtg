@@ -1,0 +1,6 @@
+create.mod Box::id<T>(T x).T {
+    return x;
+}
+create.mod Main::main() {
+    do.emit::Box::id(42);
+}

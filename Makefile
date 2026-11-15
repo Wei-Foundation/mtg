@@ -4,16 +4,19 @@
 CXX      ?= g++
 CPPFLAGS ?=
 CXXFLAGS ?= -std=c++26 -O3
-LDFLAGS  ?=
 
 SRC := src/main.cpp
 
 ifeq ($(OS),Windows_NT)
+# MinGW ld 默认把当前时间写进 COFF 头，同源码两次构建字节不同。
+# --no-insert-timestamp 把该字段置 0，让编译器自身也可复现构建。
+LDFLAGS  ?= -Wl,--no-insert-timestamp
 TARGET  := mtg.exe
 RM      := del /Q
 ERRNULL := 2>nul
 RUN     := $(TARGET)
 else
+LDFLAGS  ?=
 TARGET  := mtg
 RM      := rm -f
 ERRNULL := 2>/dev/null
