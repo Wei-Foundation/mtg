@@ -100,7 +100,7 @@ Check "unknown-subcommand" ($r.ExitCode -eq 2)
 
 $r = Build-Hello ""
 Check "build-success" ($r.ExitCode -eq 0)
-Check "build-done-text" ((Normalize $r.StdOut).Contains("[done] hello-cli.exe (win64)"))
+Check "build-done-text" ((Normalize $r.StdOut) -match '(\[done\]|\[完成\]|\[ 成功 \])' -and (Normalize $r.StdOut).Contains("hello-cli.exe (win64)"))
 Check "build-output-exists" (Test-Path -LiteralPath $outExe)
 
 $run = Invoke-Captured -File $outExe -Arguments "" -WorkingDirectory $work
@@ -110,22 +110,22 @@ $r = Invoke-Captured -File $Compiler -Arguments ("build `"$hello`"") -WorkingDir
 Check "default-output-name" (($r.ExitCode -eq 0) -and (Test-Path -LiteralPath (Join-Path $defaultDir "hello.exe")))
 
 $r = Build-Hello "-std:zh"
-Check "std-zh-rejected" ($r.ExitCode -eq 2)
+Check "std-zh-accepted" ($r.ExitCode -eq 0)
 
 $r = Build-Hello "-std:wenyan"
-Check "std-wenyan-rejected" ($r.ExitCode -eq 2)
+Check "std-wenyan-accepted" ($r.ExitCode -eq 0)
 
 $r = Build-Hello "-std:wei27"
 Check "std-wei27-accepted" ($r.ExitCode -eq 0)
 
-$r = Build-Hello "-target linux"
-Check "target-linux-rejected" ($r.ExitCode -eq 2)
+$r = Build-Hello "-target linux64"
+Check "target-linux64-accepted" ($r.ExitCode -eq 0)
 
 $r = Build-Hello "-target win64"
 Check "target-win64-accepted" ($r.ExitCode -eq 0)
 
 $r = Build-Hello "-wide"
-Check "wide-rejected" ($r.ExitCode -eq 2)
+Check "wide-accepted" ($r.ExitCode -eq 0)
 
 $r = Invoke-Captured -File $Compiler -Arguments ("build `"$hello`" -o") -WorkingDirectory $work
 Check "o-missing-value" ($r.ExitCode -eq 2)

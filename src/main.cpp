@@ -201,7 +201,7 @@ enum class TokType {
 	Kw_create, Kw_func, Kw_int, Kw_bool, Kw_double, Kw_char, Kw_omni, Kw_ptr,
 	Kw_if, Kw_else, Kw_for, Kw_while, Kw_loop, Kw_return,
 	Kw_true, Kw_false, Kw_null,
-	Kw_output, Kw_input,
+	Kw_output, Kw_input, Kw_pause,
 	Kw_require, Kw_stat,
 	Kw_mod, Kw_part, Kw_access, Kw_adv, Kw_struct,
 	Kw_do,
@@ -392,13 +392,14 @@ namespace wei::ast {
 	struct ModulePathGet;
 	struct MatchCase;
 	struct TypeLit;
+	struct Pause;
 	struct SizeofExpr;
 	struct NewExpr;
 	struct DeleteExpr;
 	struct CastExpr;
 
 	using Expr = std::variant<IntLit, DoubleLit, StrLit, BoolLit, Ident, Binary, Unary, Call,
-	      Output, Input, IndexExpr, ModulePathGet, TupleLit,
+	      Output, Input, Pause, IndexExpr, ModulePathGet, TupleLit,
 	      SizeofExpr, NewExpr, DeleteExpr, CastExpr,
 	      RangeLit, TupleIndexExpr, TypeofExpr, IsExpr, InExpr,
 	      AwaitExpr, CoExpr, CompileTimeExpr, ForallExpr, ExistsExpr>;
@@ -898,6 +899,13 @@ namespace wei::ast {
 		int col = 0;
 	};
 
+	struct Pause {
+		std::string prompt;   /* 自定义提示语；为空用默认"按任意键继续···" */
+		bool has_prompt = false;
+		int line = 0;
+		int col = 0;
+	};
+
 	struct IndexExpr {
 		std::string name;
 		std::unique_ptr<Expr> idx;
@@ -964,6 +972,7 @@ static const std::unordered_map<std::string, TokType> kEngKws = {
 	{"struct", TokType::Kw_struct},
 	{"do", TokType::Kw_do},
 	{"recv", TokType::Kw_input},
+	{"pause", TokType::Kw_pause},
 	{"newline", TokType::Kw_换行},
 	{"outlb", TokType::Kw_换行},
 	{"match", TokType::Kw_match},
@@ -1124,6 +1133,16 @@ static const std::unordered_map<std::string, TokType> kCjkKws = {
 	{"释放", TokType::Kw_delete},
 	{"让出", TokType::Kw_yield},
 	{"产出", TokType::Kw_yield},
+	/* ── 依赖管理特有关键字 (Wei Native) ──
+	   映射到已有 wei27 token, Parser 的 is_req/is_prov/package/use 判定
+	   无需改动即可识别。写在 create.mod Name::依赖(A,B) 的成员位置。 */
+	{"依赖", TokType::Kw_depends},
+	{"需", TokType::Kw_require},
+	{"供给", TokType::Kw_provides},
+	{"提供", TokType::Kw_provides},
+	{"包", TokType::Kw_package},
+	{"用", TokType::Kw_use},
+	{"引入", TokType::Kw_import},
 };
 
 static constexpr bool isCjkLead(unsigned char b) {
@@ -1225,20 +1244,35 @@ static bool cjkNumToLL(const std::string& cn, long long& out) {
    虚词(之/者/也/焉/矣/其/此/而)直接删除或转成句读 —— 文言靠它们断句,
    而 wei27 靠空白与标点。注意这会占用这些字: 不要拿它们当变量名。 */
 static const DialectRule kClassicalRules[] = {
-	/* 声明: 吾有一數 / 今有一術 …… 整体替换为 create.<type> */
-	{"吾有一數", "create.int", true}, {"吾有一術", "create.func", true},
+	/* 声明: 吾有一數 / 今有一術 …… 整体替换为 create.<type>。
+	   「術」映射到 create.mod —— wei27 的函数定义只有
+	   `create.mod 模::法(参数).返回类型 { … }` 一种顶层形式,
+	   故文言写「吾有一術 曰數學::進(int n).int { … }」即可。 */
+	{"吾有一數", "create.int", true}, {"吾有一術", "create.mod", true},
 	{"吾有一爻", "create.bool", true}, {"吾有一浮", "create.double", true},
 	{"吾有一言", "create.char", true}, {"吾有一物", "create.omni", true},
 	{"吾有一指", "create.ptr", true}, {"吾有一元", "create.tuple", true},
-	{"今有一數", "create.int", true}, {"今有一術", "create.func", true},
+	{"今有一數", "create.int", true}, {"今有一術", "create.mod", true},
 	{"今有一爻", "create.bool", true}, {"今有一浮", "create.double", true},
 	{"今有一言", "create.char", true}, {"今有一物", "create.omni", true},
 	{"今有一指", "create.ptr", true}, {"今有一元", "create.tuple", true},
+	/* 简体文言声明: 与繁体一一对应, 写「吾有一数」同样能编译 */
+	{"吾有一数", "create.int", true}, {"吾有一术", "create.mod", true},
+	{"吾有一爻", "create.bool", true}, {"吾有一浮", "create.double", true},
+	{"吾有一言", "create.char", true}, {"吾有一物", "create.omni", true},
+	{"吾有一指", "create.ptr", true}, {"吾有一元", "create.tuple", true},
+	{"今有一数", "create.int", true}, {"今有一术", "create.mod", true},
+	{"今有一爻", "create.bool", true}, {"今有一浮", "create.double", true},
+	{"今有一言", "create.char", true}, {"今有一物", "create.omni", true},
+	{"今有一指", "create.ptr", true}, {"今有一元", "create.tuple", true},
+	/* 模块: 函数须挂在模块下, 故补纯文言的模块声明写法 */
+	{"吾有一模", "create.mod", true}, {"今有一模", "create.mod", true},
 	{"吾有", "create", true}, {"今有", "create", true},
 	/* 裸类型名 */
 	{"一數", "int", false}, {"一術", "func", false}, {"一爻", "bool", false},
 	{"一浮", "double", false}, {"一言", "char", false}, {"一物", "omni", false},
 	{"一指", "ptr", false}, {"一元", "tuple", false},
+	{"一数", "int", false}, {"一术", "func", false},
 	/* 赋值与命名。
 	   「曰」有两种身份, 由 pendingDecl 在扫描时消歧:
 	     吾有一數 曰甲   → create.int 甲     (声明之后, 曰 = 命名引导词)
@@ -1248,13 +1282,17 @@ static const DialectRule kClassicalRules[] = {
 	{"曰", "=", false},
 	{"其值為", "=", false}, {"其值为", "=", false},
 	{"為是", "=", false}, {"為", "=", false}, {"为", "=", false}, {"乃", "=", false},
+	{"即", "=", false},
 	/* if/while 在 wei27 里必须带括号: `if (甲 < 乙) {`。
 	   文言没有这对括号, 故这里只开不闭, 由扫描器在遇到 `{` 或句读时
 	   自动补上右括号(见 normalizeDialect 里的 pendingParen)。 */
 	{"若非", "if (!", false}, {"若", "if (", false},
+	{"設若", "if (", false}, {"设若", "if (", false},
+	{"假令", "if (", false}, {"苟", "if (", false}, {"誠", "if (", false}, {"诚", "if (", false},
 	{"否則也", "else", false}, {"否則", "else", false}, {"否则", "else", false},
 	{"不然", "else", false}, {"抑或", "else", false},
-	{"每當", "while (", false}, {"當", "while (", false}, {"当", "while (", false},
+	{"每當", "while (", false}, {"每当", "while (", false},
+	{"當", "while (", false}, {"当", "while (", false},
 	{"遍歷", "for", false}, {"遍历", "for", false}, {"遍", "for", false},
 	{"凡有", "forall", false}, {"凡是", "forall", false}, {"凡", "forall", false},
 	{"其中有", "exists", false}, {"中有", "exists", false}, {"其有", "exists", false},
@@ -1264,8 +1302,9 @@ static const DialectRule kClassicalRules[] = {
 	{"書之", "do.emit::", false}, {"書", "do.emit::", false}, {"书", "do.emit::", false},
 	{"輸出", "do.emit::", false}, {"输出", "do.emit::", false},
 	{"輸入", "do.recv::", false}, {"输入", "do.recv::", false}, {"取入", "do.recv::", false},
+	{"暂停", "do.pause", false}, {"暫停", "do.pause", false}, {"稍候", "do.pause", false},
 	/* 逻辑 */
-	{"且", "and", false}, {"或", "or", false}, {"非", "not", false},
+	{"且", "and", false}, {"與", "and", false}, {"或", "or", false}, {"非", "not", false},
 	{"陽", "true", false}, {"陰", "false", false},
 	{"真", "true", false}, {"假", "false", false},
 	/* 算术 */
@@ -1273,10 +1312,13 @@ static const DialectRule kClassicalRules[] = {
 	{"加", "+", false}, {"減", "-", false}, {"减", "-", false},
 	{"乘", "*", false}, {"除", "/", false},
 	{"取餘", "%", false}, {"取余", "%", false}, {"餘", "%", false}, {"余", "%", false},
-	/* 比较 */
-	{"不大於", "<=", false}, {"不小于", ">=", false},
+	/* 比较: 简繁双向, 并补文言惯用说法 */
+	{"不大於", "<=", false}, {"不大于", "<=", false},
+	{"不小於", ">=", false}, {"不小于", ">=", false},
 	{"大於", ">", false}, {"大于", ">", false},
+	{"多於", ">", false}, {"多于", ">", false}, {"勝於", ">", false}, {"胜于", ">", false},
 	{"小於", "<", false}, {"小于", "<", false},
+	{"少於", "<", false}, {"少于", "<", false}, {"不及", "<", false},
 	{"不等於", "!=", false}, {"不等于", "!=", false},
 	{"等於", "==", false}, {"等于", "==", false},
 	/* 范围 */
@@ -1287,6 +1329,9 @@ static const DialectRule kClassicalRules[] = {
 	{"之", ".", false}, {"者", "", false}, {"也", "", false},
 	{"焉", "", false}, {"矣", "", false}, {"其", "", false},
 	{"此", "", false}, {"而", "", false}, {"於", " ", false}, {"于", " ", false},
+	/* 发语词与顺承虚词: 只起断句作用, 删去即可 */
+	{"夫", "", false}, {"盖", "", false}, {"蓋", "", false},
+	{"故", "", false}, {"是以", "", false}, {"凡此", "", false},
 	/* 句读与引号 */
 	{"。", ";", false}, {"，", " ", false}, {"、", " ", false},
 	{"「", "", false}, {"」", "", false}, {"『", "", false}, {"』", "", false},
@@ -1313,6 +1358,7 @@ static const DialectRule kChineseRules[] = {
 	/* 输入输出 */
 	{"輸出", "do.emit::", false}, {"输出", "do.emit::", false},
 	{"輸入", "do.recv::", false}, {"输入", "do.recv::", false},
+	{"暂停", "do.pause", false}, {"暫停", "do.pause", false}, {"稍候", "do.pause", false},
 
 	/* ── 中文关键字 → wei27 ──
 	   kCjkKws 只在**词法层**把这些词识别成了独立 TokType, 而 Parser 的
@@ -1343,6 +1389,9 @@ static const DialectRule kChineseRules[] = {
 	{"转换", "cast", false}, {"类型Of", "typeof", false}, {"大小Of", "sizeof", false},
 	{"新建", "new", false}, {"释放", "delete", false},
 	{"让出", "yield", false}, {"产出", "yield", false},
+	/* 依赖管理特有关键字由 kCjkKws 在词法层识别为中文 token。
+	   禁止在此加入 "用"→use 等单字规则: 规范化是子串替换,
+	   会把 "应用" 之类的标识符改写成 "应use"。 */
 };
 
 static std::vector<DialectRule> sortedRules(const DialectRule* arr, size_t n) {
@@ -1422,6 +1471,17 @@ static std::string normalizeDialect(const std::string& src, WeiStd st) {
 			}
 			if (i < src.size()) { out.push_back(src[i]); i++; }
 			pendingDecl = false;
+			continue;
+		}
+		/* 行注释原样透传: 注释是写给人看的, 绝不能被方言改写破坏可读性。
+		   否则「歸回下一個位置」会变成「return回下一個位置」、
+		   「負數亦可以」变成「-數亦可以」, 越改越难读。
+		   放在字符串处理之后, 故字符串里的 "http://" 不会被误判。 */
+		if (src[i] == '/' && i + 1 < src.size() && src[i + 1] == '/') {
+			size_t e = src.find('\n', i);
+			if (e == std::string::npos) e = src.size();
+			out.append(src, i, e - i);
+			i = e;
 			continue;
 		}
 		unsigned char b = static_cast<unsigned char>(src[i]);
@@ -1931,7 +1991,12 @@ namespace wei::diag {
 			"__atomic_add", "__atomic_cas", "__atomic_fetch_add", "__atomic_xchg", "__mfence",
 			"__thread", "__rt_alloc", "__rt_free", "__mulhi", "__umulhi", "__mullo", "__umullo",
 			"__addc", "__subb", "__byte_at", "__store_byte", "__exit", "__command_line",
-			"__file_open", "__file_close", "__file_write", "__read_file", "__write_file"
+			"__file_open", "__file_close", "__file_write", "__read_file", "__write_file",
+			"__fs_open", "__fs_read", "__fs_write", "__fs_seek", "__fs_tell", "__fs_flush",
+			"__fs_close", "__fs_exists", "__fs_is_file", "__fs_is_dir", "__fs_size",
+			"__fs_mtime", "__fs_sep", "__fs_mkdir", "__fs_rmdir", "__fs_remove",
+			"__fs_rename", "__fs_opendir", "__fs_readdir", "__fs_dirent_is_dir",
+			"__fs_closedir", "__fs_cwd", "__fs_chdir"
 		};
 		return v;
 	}
@@ -3130,6 +3195,7 @@ class Parser {
 		std::vector<wei::ast::Stmt> parseBlock();
 		wei::ast::Stmt parseOutputStmt();
 		wei::ast::Stmt parseInputStmt();
+		wei::ast::Stmt parsePauseStmt();
 		wei::ast::Stmt parseVarDeclStmt(const std::string& typeName, bool advPath = false);
 		wei::ast::Stmt parseAccessStmt(bool adv);
 		wei::ast::Stmt parseIfStmt();
@@ -3531,6 +3597,7 @@ using wei::ast::IfStmt;
 using wei::ast::ImportDecl;
 using wei::ast::IndexExpr;
 using wei::ast::Input;
+using wei::ast::Pause;
 using wei::ast::IntLit;
 using wei::ast::DoubleLit;
 using wei::ast::LoopStmt;
@@ -5377,8 +5444,10 @@ Stmt Parser::parseStmt() {
 			return parseOutputStmt();
 		} else if (cur().is(TokType::Kw_input)) {
 			return parseInputStmt();
+		} else if (cur().is(TokType::Kw_pause)) {
+			return parsePauseStmt();
 		} else {
-			die("do 后期望 emit 或 recv", cur());
+			die("do 后期望 emit、recv 或 pause", cur());
 		}
 	}
 	if (cur().is(TokType::Kw_if)) {
@@ -5704,6 +5773,27 @@ Stmt Parser::parseInputStmt() {
 	in.line = line;
 	in.col = col;
 	*inExpr = std::move(in);
+	es.expr = std::move(inExpr);
+	return es;
+}
+
+Stmt Parser::parsePauseStmt() {
+	int32_t line = cur().line;
+	int32_t col = cur().col;
+	pos_++;  // pause
+	ExprStmt es;
+	auto inExpr = std::make_unique<Expr>();
+	Pause ps;
+	ps.line = line;
+	ps.col = col;
+	if (check(TokType::DoubleColon)) {
+		pos_++;
+		const Token& s = expect(TokType::StrLit, "pause 提示语字符串");
+		ps.prompt = s.text;
+		ps.has_prompt = true;
+	}
+	expect(TokType::Semicolon, "';'");
+	*inExpr = std::move(ps);
 	es.expr = std::move(inExpr);
 	return es;
 }
@@ -6763,14 +6853,19 @@ std::unique_ptr<Expr> Parser::parseIdentOrCall() {
 		name = cur().text; /* 成员名: main / _ 等 */
 		pos_++;
 	}
-	/* 显式类型实参: f<int>(x) / M::f<double>(y)
-	   只有"尖括号里全是标识符、且以 > 收尾并紧跟 (" 才当作类型实参，
-	   否则 `a < b` 这种比较表达式会被误判成泛型调用。 */
-	if (check(TokType::IOLt) && checkAt(1, TokType::Ident)) {
+	/* 显式类型实参: f<int>(x) / M::f<double, _>(y)
+	   尖括号里允许标识符、内建类型关键字（含 ptr.int 形式）与推断占位符 `_`，
+	   以 > 收尾并紧跟 ( 才当作类型实参，避免 `a < b` 被误判成泛型调用。 */
+	auto isTypeArgTok = [&](size_t k) -> bool {
+		return peek(k).type == TokType::Ident || isTypeKw(peek(k).type);
+	};
+	if (check(TokType::IOLt) && isTypeArgTok(1)) {
 		size_t j = 1;
 		bool shaped = false;
-		while (checkAt(j, TokType::Ident)) {
+		while (isTypeArgTok(j)) {
 			j++;
+			/* ptr.int / 指针.整型 这类链式类型名算一个实参 */
+			if (checkAt(j, TokType::Dot) && isTypeKw(peek(j + 1).type)) j += 2;
 			if (checkAt(j, TokType::Comma)) { j++; continue; }
 			break;
 		}
@@ -6778,8 +6873,10 @@ std::unique_ptr<Expr> Parser::parseIdentOrCall() {
 		if (shaped) {
 			pos_++;
 			while (!eof() && !check(TokType::IOGt)) {
-				const Token& t = expect(TokType::Ident, "类型实参");
-				explicit_targs.push_back(t.text);
+				std::string tname;
+				if (isTypeKw(cur().type)) tname = parseTypeName();
+				else { tname = cur().text; pos_++; }
+				explicit_targs.push_back(tname);
 				if (check(TokType::Comma)) { pos_++; continue; }
 				break;
 			}
@@ -8363,6 +8460,18 @@ struct Mono {
 		return true;
 	}
 
+	/* `_` 占位符：显式类型实参里未指定的位置由对应实参推导 */
+	static bool fillExplicitHoles(const Call& c, const Infer& inf, std::vector<std::string>& ta) {
+		for (size_t i = 0; i < ta.size(); i++) {
+			if (ta[i] != "_") continue;
+			if (i >= c.args.size() || !c.args[i]) return false;
+			std::string got = inf.of(*c.args[i]);
+			if (got.empty() || got == "_") return false;
+			ta[i] = got;
+		}
+		return true;
+	}
+
 	/* 生成一个实例；返回实例名，失败返回空串 */
 	std::string instantiate(const std::string& tname, const std::vector<std::string>& targs,
 	                        const std::vector<std::string>& explicitArgs = {},
@@ -8415,6 +8524,8 @@ struct Mono {
 					ta[i] = got;
 				}
 				if (!ok) return;      /* 推导不出 → 保留原样，后端会明确报错 */
+			} else if (!fillExplicitHoles(*c, inf, ta)) {
+				return;               /* `_` 推导不出 → 保留原样 */
 			}
 			std::vector<int64_t> va;
 			if (!callValueArgs(*c, va)) return;
@@ -8486,6 +8597,8 @@ struct Mono {
 							ta[i] = got;
 						}
 						if (!ok) return;
+					} else if (!fillExplicitHoles(*c, inf, ta)) {
+						return;
 					}
 					std::vector<int64_t> va;
 					if (!callValueArgs(*c, va)) return;
@@ -9527,6 +9640,30 @@ namespace wei::types {
 					}
 					return {TypeKind::Int, ""};
 				}
+				/* ── 跨平台文件系统原语 ──
+				   __fs_* 在 win64 与 linux64 都可用；参数数量在这里统一校验。 */
+				if (node.callee.rfind("__fs_", 0) == 0) {
+					const std::string& fn = node.callee;
+					size_t expect = static_cast<size_t>(-1);
+					bool ret_char = false;
+					if (fn == "__fs_open") expect = 2;
+					else if (fn == "__fs_read" || fn == "__fs_write" || fn == "__fs_seek") expect = 3;
+					else if (fn == "__fs_tell" || fn == "__fs_flush" || fn == "__fs_close" ||
+					         fn == "__fs_exists" || fn == "__fs_is_file" || fn == "__fs_is_dir" ||
+					         fn == "__fs_size" || fn == "__fs_mtime" ||
+					         fn == "__fs_mkdir" || fn == "__fs_rmdir" || fn == "__fs_remove" ||
+					         fn == "__fs_opendir" || fn == "__fs_readdir" ||
+					         fn == "__fs_dirent_is_dir" || fn == "__fs_closedir" ||
+					         fn == "__fs_chdir") expect = 1;
+					else if (fn == "__fs_rename" || fn == "__fs_cwd") expect = 2;
+					else if (fn == "__fs_sep") expect = 0;
+					else throw std::runtime_error("未知文件系统内置函数: " + fn + " at " + std::to_string(node.line) + ":" + std::to_string(node.col));
+					if (node.args.size() != expect) {
+						throw std::runtime_error(fn + " 参数数量错误 at " + std::to_string(node.line) + ":" + std::to_string(node.col));
+					}
+					if (fn == "__fs_readdir" || fn == "__fs_cwd" || fn == "__fs_sep") ret_char = true;
+					return {ret_char ? TypeKind::Char : TypeKind::Int, ""};
+				}
 				const Type* calleeTy = lookupVar(scope, node.callee);
 				if (!calleeTy) {
 					/* 富诊断: 未声明函数。带拼写建议 —— 这是最常见的一类手误。 */
@@ -9559,6 +9696,8 @@ namespace wei::types {
 				}
 				return {TypeKind::Void, ""};
 			} else if constexpr(std::is_same_v<T, ast::Input>) {
+				return {TypeKind::Void, ""};
+			} else if constexpr(std::is_same_v<T, ast::Pause>) {
 				return {TypeKind::Void, ""};
 			} else if constexpr(std::is_same_v<T, ast::IndexExpr>) {
 				const Type* vt = lookupVar(scope, node.name);
@@ -10480,11 +10619,13 @@ namespace {
 				rex_wrb(r, base);
 				u8(0x8D);
 				modrm(1, r, base);
+				if ((base & 7) == 4) u8(0x24);
 				u8(static_cast<uint8_t>(d));
 			} else {
 				rex_wrb(r, base);
 				u8(0x8D);
 				modrm(2, r, base);
+				if ((base & 7) == 4) u8(0x24);
 				u32(static_cast<uint32_t>(d));
 			}
 		}
@@ -10494,6 +10635,7 @@ namespace {
 			rex_wrb(r, base);
 			u8(0x8D);
 			modrm(2, r, base);
+			if ((base & 7) == 4) u8(0x24);
 			u32(static_cast<uint32_t>(d));
 		}
 		void lea64r_rip(int r) {
@@ -10899,6 +11041,7 @@ namespace {
 	using wei::ast::Call;
 	using wei::ast::Output;
 	using wei::ast::Input;
+	using wei::ast::Pause;
 	using wei::ast::IndexExpr;
 	using wei::ast::Block;
 	using wei::ast::IfStmt;
@@ -10930,9 +11073,33 @@ namespace {
 	   how to emit I/O, the entry stub, the import table / GOT and the final
 	   executable container. */
 	class NativeGen;
+
+	/* 跨平台 C 运行库符号。文件系统原语统一通过这些符号实现：
+	   Win64 走 msvcrt / kernel32 的导入表，Linux64 走 libc.so.6 的 PLT。
+	   枚举顺序只用于稳定命名，实际导入槽位由各 Target 的 libcIndex 决定。 */
+	enum class Libc {
+		Printf, Exit, Scanf,
+		Fopen, Fread, Fwrite, Fclose, Fseek, Ftell, Fflush,
+		Strncpy, Strlen, Sprintf, Strcmp, Malloc, Free,
+		Stat, Access, Mkdir, Rmdir, Unlink, Rename,
+		Opendir, Readdir, Closedir, Getcwd, Chdir,
+		GetFileAttributesA, GetFileAttributesExA,
+		CreateDirectoryA, RemoveDirectoryA, DeleteFileA, MoveFileExA,
+		FindFirstFileA, FindNextFileA, FindClose,
+		GetCurrentDirectoryA, SetCurrentDirectoryA,
+		GetStdHandle, ReadFile, VirtualAlloc, VirtualProtect,
+		SetConsoleOutputCP, SetConsoleCP, GetCommandLineA, Getch
+	};
+
 	struct Target {
 		virtual ~Target() {}
 		virtual const char* id() const = 0;
+		/* 平台导入槽位：Win64 返回 IAT 槽号，Linux64 返回 PLT 桩号。 */
+		virtual int libcIndex(Libc fn) const = 0;
+		/* 调用约定中的第 i 个整数实参寄存器（0 起）。 */
+		virtual int argReg(int i) const = 0;
+		/* 发出一条对 C 运行库符号的调用。 */
+		virtual void emitLibcCall(NativeGen& g, Libc fn) = 0;
 		/* bytes reserved at the start of the data area for the import table / GOT */
 		virtual size_t importSize() const = 0;
 		/* byte offset of a format string (kind 0=int, 2=str, 3=dbl) within the data area */
@@ -10940,6 +11107,7 @@ namespace {
 		virtual void emitDataPrologue(NativeGen& g) = 0;
 		virtual void emitOutput(NativeGen& g, Output& n) = 0;
 		virtual void emitInput(NativeGen& g, Input& n) = 0;
+		virtual void emitPause(NativeGen& g, Pause& n) = 0;
 		virtual void emitEntryStub(NativeGen& g) = 0;
 		/* 运行时的 panic 桩：打印 msg 并终止进程（Win64: printf+ExitProcess，
 		   Linux64: write(2)+exit(60)）。off 返回桩的代码偏移。 */
@@ -11336,9 +11504,13 @@ namespace {
 		c_.lea_scaled(dst, base, scale, disp);
 	}
 
-			/* break / continue: 每层循环一个待回填的跳转列表。 */
+			/* break / continue: 每层循环一个待回填的跳转列表。
+			   brk_[i] 收集 break 发出的 jmp label（回填到循环出口）。
+			   cont_[i] 收集 continue 发出的 jmp label（回填到 continue 目标：
+			   while=循环顶部, for=step 段）。用 label 而非绝对地址，是因为
+			   for 的 step 段在 body 代码生成之后才知道位置。 */
 			std::vector<std::vector<int>> brk_;
-			std::vector<size_t> cont_;
+			std::vector<std::vector<int>> cont_;
 			/* ── RAII 自动释放（值语义，不引入任何面向对象机制）─────────────
 			   `create.own p = new int;` 登记进 owned_scopes_，离开所在块
 			   时自动调 rt_free。等同 Rust 所有权释放 / C++ RAII 的效果，
@@ -11796,8 +11968,22 @@ namespace {
 			   生成**逐字节一致**的代码，否则 patch 错位 → 段错误。
 			   证明结果按 (函数, trip, body 大小) 缓存，第二遍强制复用。 */
 			std::map<std::string, std::set<std::string>> acc_proof_cache_;
+			/* 与 acc_proof_cache_ 同 key，缓存每个被证明变量的绝对值上界。
+			   generate() 第二遍要复现第一遍的窄值判定，否则两遍代码不一致。 */
+			std::map<std::string, std::map<std::string, wei_i128>> acc_bound_cache_;
 			std::set<std::string> active_ovf_free_vars_;
+			/* 被 proveAccumNoOverflow 证明循环内不溢出的变量 → 绝对值上界。
+			   -wide 的窄值快速路径用它给变量定区间：上界内的值一定是窄的，
+			   可以直接走 64 位运算，不必维护影子高位槽。 */
+			std::map<std::string, wei_i128> acc_abs_bound_;
 			bool suppress_ovf_ = false;
+			/* ── -wide 窄循环优化 ────────────────────────────────────────
+			   循环被 proveAccumNoOverflow 证明全程在 int64 内时，128 位值
+			   等价于 lo 的符号扩展。此时临时关掉 wide_mode_，让循环走
+			   normal 的寄存器提升/LEA 路径；出口再把 hi 槽同步为 lo 的
+			   符号扩展，既拿到 normal 的速度又保持 128 位语义。 */
+			bool wide_narrow_loop_ = false;
+			std::map<int, std::string> wide_narrow_slot_name_;   /* slot → 变量名 */
 			void collectArrayBounds(std::vector<Stmt>& body);
 			std::set<std::string> proveAccumNoOverflow(WhileStmt& w);
 			void noteIdxUB(const std::string& n, int64_t ub) { idx_ub_[n] = ub; }
@@ -11817,6 +12003,12 @@ namespace {
 			bool isWideIntVar(const std::string& n) const;
 			uint32_t wideHiSlot(const std::string& n);   /* 首次调用时分配 */
 			bool gen_binary_wide(Binary& n);             /* 返回 false 表示不支持 */
+			/* 窄值区间证明：结果 ok 表示表达式值恒在 int64 内。
+			   与 rngOf 不同，这里认 known_const_ 与 acc_abs_bound_，
+			   供 -wide 判断是否可走 64 位快速路径。 */
+			struct NarrowRng { wei_i128 lo = 0, hi = 0; bool ok = false; };
+			NarrowRng narrowRng(const Expr& e, int depth = 0);
+			bool exprNarrow(const Expr& e) { return narrowRng(e).ok; }
 
 			/* ── 128 位算术所需的少量缺失编码 ── */
 			void emit_adc_rr(int dst, int src);
@@ -12129,6 +12321,13 @@ namespace {
 				c_.u32(0);
 				global_rip_patches_.push_back({disp_pos, slot});
 			}
+			/* 字符串常量地址 -> 寄存器，登记数据区回填 */
+			void emitStrConstPtr(int reg, const std::string& s) {
+				c_.lea64r_rip(reg);
+				size_t p = c_.pos();
+				c_.u32(0);
+				str_patches_.push_back({p, s});
+			}
 			int emit_jmp() {
 				int idx = static_cast<int>(labels_.size());
 				labels_.push_back({false, 0, c_.jmp32()});
@@ -12142,6 +12341,13 @@ namespace {
 			void patch(int idx) {
 				auto& lb = labels_[idx];
 				c_.patch_jmp(lb.pos);
+			}
+			/* 回填 jmp label 到指定绝对地址（patch() 只能回填到当前位置）。
+			   continue 需要跳到循环顶部/ step 段，而这些地址在 emit 时未知。 */
+			void patch_to(int idx, size_t target) {
+				auto& lb = labels_[idx];
+				int32_t off = static_cast<int32_t>(target - (lb.pos + 4));
+				c_.patch_u32(lb.pos, static_cast<uint32_t>(off));
 			}
 
 			uint32_t local_slot(const std::string& name, bool alloc, int64_t array_len = 0);
@@ -12323,6 +12529,7 @@ namespace {
 			void gen_expr_inner(Expr& e);   /* gen_expr 去掉 '?' 展开后的本体 */
 			bool is_builtin_call(const std::string& name) const;
 			void gen_builtin_call(Call& n);
+			void gen_fs_builtin(Call& n);
 			void emit_udivmod128_stub();
 			void emit_udivmod128_call(bool want_remainder);
 		/* D3: 取变量地址到 rbx（原子操作用） */
@@ -12462,6 +12669,7 @@ struct LoopOptimizer {
 	}
 
 	bool NativeGen::funcReturnsString(const std::string& name) const {
+		if (name == "__fs_sep" || name == "__fs_readdir" || name == "__fs_cwd") return true;
 		auto it = ret_string_index_.find(name);
 		return it != ret_string_index_.end() && it->second;
 	}
@@ -14262,6 +14470,7 @@ struct LoopOptimizer {
 	}
 
 	bool NativeGen::is_builtin_call(const std::string& name) const {
+		if (name.rfind("__fs_", 0) == 0) return true;
 		return name == "__command_line" || name == "__byte_at" || name == "__store_byte" || name == "__read_file" || name == "__write_file" ||
 		       name == "__exit" ||
 		       name == "__file_open" || name == "__file_write" || name == "__file_close" ||
@@ -15071,8 +15280,487 @@ struct LoopOptimizer {
 		}
 	}
 
+	/* ── 跨平台文件系统原语 ───────────────────────────────────────────────
+	   __fs_* 是文件系统的低层接口：文件句柄、目录遍历、属性查询与目录操作。
+	   所有平台差异都封在这里：Win64 走 msvcrt / kernel32，Linux64 走 libc.so.6。
+	   返回 0 表示成功（或布尔假）的约定统一如下：
+	     - open/opendir/readdir/cwd/sep 返回指针或句柄，失败为 0
+	     - read/write 返回实际字节数，失败为 0
+	     - 其余返回 0 成功、-1 失败；谓词返回 1/0  */
+	void NativeGen::gen_fs_builtin(Call& n) {
+		const std::string& f = n.callee;
+		const bool win = target_ && std::string(target_->id()) == "win64";
+		const int r0 = target_->argReg(0);
+		const int r1 = target_->argReg(1);
+		const int r2 = target_->argReg(2);
+		const int r3 = target_->argReg(3);
+
+		auto failArgs = [&]() {
+			throw std::runtime_error(f + " 参数数量错误 at " + std::to_string(n.line) + ":" + std::to_string(n.col));
+		};
+		auto need = [&](size_t k) { if (n.args.size() != k) failArgs(); };
+		auto begin = [&](size_t argc, size_t scratch) {
+			size_t total = (32 + scratch + 15) & ~size_t(15);
+			if (total < 32) total = 32;
+			c_.save_rsp_r15();
+			c_.align_rsp16();
+			c_.sub_rsp(static_cast<int>(total));
+			for (size_t i = 0; i < argc; i++) {
+				gen_expr(*n.args[i]);
+				if (exprIsI32(*n.args[i])) c_.movsxd_rax_eax();
+				c_.mov_memd8_64r(4, static_cast<int64_t>(i * 8), 0);
+			}
+		};
+		auto load = [&](int reg, size_t i) { c_.mov64r_memd8(reg, 4, static_cast<int64_t>(i * 8)); };
+		auto imm = [&](int reg, int64_t v) { c_.mov64r_imm64(reg, v); };
+		auto call = [&](Libc fn) {
+			c_.xor_rm64_r64(0, 0);              /* 变参函数 AL=0，非变参无副作用 */
+			target_->emitLibcCall(*this, fn);
+		};
+		auto cmp_eax = [&](int32_t v) { c_.u8(0x3D); c_.u32(static_cast<uint32_t>(v)); };
+		auto test_eax = [&]() { c_.u8(0x85); c_.u8(0xC0); };
+		auto bool_after_test = [&]() {
+			test_eax();
+			c_.setcc_r8(0x5, 0);                /* setne al */
+			c_.movzx_r64_rm8(0, 0);
+		};
+		auto status_after_test = [&]() {
+			bool_after_test();
+			c_.alu_rm64_imm32(0, 5, 1);         /* 成功 1-1=0；失败 0-1=-1 */
+		};
+
+		if (f == "__fs_sep") {
+			need(0);
+			size_t at = c_.pos();
+			c_.lea64r_rip(0);
+			size_t dp = c_.pos();
+			c_.u32(0);
+			str_patches_.push_back({dp, win ? "\\" : "/"});
+			known_const_.clear();
+			return;
+		}
+
+		if (f == "__fs_open") {
+			need(2);
+			begin(2, 0);
+			load(r0, 0);
+			load(r1, 1);
+			call(Libc::Fopen);
+		} else if (f == "__fs_read" || f == "__fs_write") {
+			need(3);
+			begin(3, 0);
+			/* fread/fwrite(ptr, size, nmemb, stream) */
+			load(r0, 1);
+			imm(r1, 1);
+			load(r2, 2);
+			load(r3, 0);
+			call(f == "__fs_read" ? Libc::Fread : Libc::Fwrite);
+		} else if (f == "__fs_seek") {
+			need(3);
+			begin(3, 0);
+			load(r0, 0);
+			load(r1, 1);
+			load(r2, 2);
+			call(Libc::Fseek);
+		} else if (f == "__fs_tell") {
+			need(1);
+			begin(1, 0);
+			load(r0, 0);
+			call(Libc::Ftell);
+		} else if (f == "__fs_flush") {
+			need(1);
+			begin(1, 0);
+			load(r0, 0);
+			call(Libc::Fflush);
+		} else if (f == "__fs_close") {
+			need(1);
+			begin(1, 0);
+			load(r0, 0);
+			call(Libc::Fclose);
+		} else if (f == "__fs_exists") {
+			need(1);
+			begin(1, 0);
+			load(r0, 0);
+			if (win) {
+				call(Libc::GetFileAttributesA);
+				cmp_eax(-1);
+				c_.setcc_r8(0x5, 0);
+				c_.movzx_r64_rm8(0, 0);
+			} else {
+				imm(r1, 0);                    /* F_OK */
+				call(Libc::Access);
+				test_eax();
+				c_.setcc_r8(0x4, 0);           /* sete al */
+				c_.movzx_r64_rm8(0, 0);
+			}
+		} else if (f == "__fs_is_file" || f == "__fs_is_dir") {
+			need(1);
+			begin(1, 176);                     /* Linux struct stat = 144 字节 */
+			load(r0, 0);
+			if (win) {
+				call(Libc::GetFileAttributesA);
+				cmp_eax(-1);
+				int jbad = emit_jcc(0x4);   /* je → 不存在 */
+				c_.u8(0xA8);                   /* test al, FILE_ATTRIBUTE_DIRECTORY */
+				c_.u8(0x10);
+				if (f == "__fs_is_file") {
+					int jbad2 = emit_jcc(0x5);   /* jne → 是目录 */
+					imm(0, 1);
+					int jdone = emit_jmp();
+					patch(jbad);
+					patch(jbad2);
+					c_.xor_rm64_r64(0, 0);
+					patch(jdone);
+				} else {
+					int jok = emit_jcc(0x5);     /* jne → 是目录 */
+					c_.xor_rm64_r64(0, 0);
+					int jdone = emit_jmp();
+					patch(jok);
+					imm(0, 1);
+					patch(jdone);
+					patch(jbad);
+				}
+			} else {
+				c_.lea64r_memd8(r1, 4, 32);
+				call(Libc::Stat);
+				test_eax();
+				int jbad = emit_jcc(0x5);   /* jne → stat 失败 */
+				c_.mov64r_memd8(0, 4, 32 + 24);
+				c_.alu_rm64_imm32(0, 4, 0xF000);
+				c_.cmp_rm64_imm32(0, f == "__fs_is_file" ? 0x8000 : 0x4000);
+				c_.setcc_r8(0x4, 0);           /* sete al */
+				c_.movzx_r64_rm8(0, 0);
+				int jdone = emit_jmp();
+				patch(jbad);
+				c_.xor_rm64_r64(0, 0);
+				patch(jdone);
+			}
+		} else if (f == "__fs_size" || f == "__fs_mtime") {
+			need(1);
+			begin(1, 176);
+			load(r0, 0);
+			if (win) {
+				imm(r1, 0);                    /* GetFileExInfoStandard */
+				c_.lea64r_memd8(r2, 4, 32);    /* lpFileInformation */
+				call(Libc::GetFileAttributesExA);
+				test_eax();
+				int jbad = emit_jcc(0x4);
+				if (f == "__fs_size") {
+					/* nFileSizeHigh @28, nFileSizeLow @32 */
+					c_.mov64r_memd8(0, 4, 32 + 28);
+					c_.mov64r_rm64(1, 0);
+					c_.shr_rm64_imm8(1, 32);   /* rcx = low */
+					c_.shl_rm64_imm8(0, 32);   /* rax = high << 32 */
+					c_.or_r64_rm64(0, 1);
+				} else {
+					/* FILETIME @20：100ns since 1601 → Unix 秒 */
+					c_.mov64r_memd8(0, 4, 32 + 20);
+					c_.xor_rm64_r64(2, 2);
+					imm(1, 10000000);
+					c_.u8(0x48); c_.u8(0xF7); c_.u8(0xF1);   /* div rcx */
+					imm(1, 11644473600LL);
+					c_.sub_r64_rm64(0, 1);
+				}
+				int jdone = emit_jmp();
+				patch(jbad);
+				c_.mov64r_imm64(0, -1);
+				patch(jdone);
+			} else {
+				c_.lea64r_memd8(r1, 4, 32);
+				call(Libc::Stat);
+				test_eax();
+				int jbad = emit_jcc(0x5);
+				/* st_size @48；st_mtim.tv_sec @88 */
+				c_.mov64r_memd8(0, 4, f == "__fs_size" ? 32 + 48 : 32 + 88);
+				int jdone = emit_jmp();
+				patch(jbad);
+				c_.mov64r_imm64(0, -1);
+				patch(jdone);
+			}
+		} else if (f == "__fs_mkdir" || f == "__fs_rmdir" || f == "__fs_remove") {
+			need(1);
+			begin(1, 0);
+			load(r0, 0);
+			if (win) {
+				if (f == "__fs_mkdir") {
+					imm(r1, 0);
+					call(Libc::CreateDirectoryA);
+				} else if (f == "__fs_rmdir") {
+					call(Libc::RemoveDirectoryA);
+				} else {
+					call(Libc::DeleteFileA);
+				}
+				status_after_test();
+			} else {
+				if (f == "__fs_mkdir") {
+					imm(r1, 511);              /* 0777 */
+					call(Libc::Mkdir);
+				} else if (f == "__fs_rmdir") {
+					call(Libc::Rmdir);
+				} else {
+					call(Libc::Unlink);
+				}
+			}
+		} else if (f == "__fs_rename") {
+			need(2);
+			begin(2, 0);
+			load(r0, 0);
+			load(r1, 1);
+			if (win) {
+				imm(r2, 1);                    /* MOVEFILE_REPLACE_EXISTING */
+				call(Libc::MoveFileExA);
+				status_after_test();
+			} else {
+				call(Libc::Rename);
+			}
+		} else if (f == "__fs_cwd") {
+			need(2);
+			begin(2, 0);
+			load(r0, 1);
+			load(r1, 0);
+			call(win ? Libc::GetCurrentDirectoryA : Libc::Getcwd);
+			if (win) {
+				test_eax();
+				int jbad = emit_jcc(0x4);
+				load(0, 0);                    /* 返回 buf 指针 */
+				int jdone = emit_jmp();
+				patch(jbad);
+				c_.xor_rm64_r64(0, 0);
+				patch(jdone);
+			}
+		} else if (f == "__fs_chdir") {
+			need(1);
+			begin(1, 0);
+			load(r0, 0);
+			if (win) {
+				call(Libc::SetCurrentDirectoryA);
+				status_after_test();
+			} else {
+				call(Libc::Chdir);
+			}
+		} else if (f == "__fs_opendir") {
+			need(1);
+			if (win) {
+				begin(1, 96);
+				load(r0, 0);
+				call(Libc::Strlen);
+				c_.mov_memd8_64r(4, 32, 0);            /* len */
+				c_.alu_rm64_imm32(0, 0, 3);
+				c_.mov64r_rm64(r0, 0);
+				call(Libc::Malloc);
+				c_.mov_memd8_64r(4, 40, 0);            /* pathbuf */
+				c_.test_rm64_r64(0, 0);
+				int jfail = emit_jcc(0x4);
+				c_.mov64r_memd8(r0, 4, 40);
+				{
+					size_t fp = c_.pos();
+					c_.lea64r_rip(r1);
+					size_t dp = c_.pos();
+					c_.u32(0);
+					str_patches_.push_back({dp, "%s\\*"});
+				}
+				c_.mov64r_memd8(r2, 4, 0);
+				call(Libc::Sprintf);
+				c_.mov64r_imm64(r0, 608);
+				call(Libc::Malloc);
+				c_.mov_memd8_64r(4, 48, 0);            /* find state */
+				c_.test_rm64_r64(0, 0);
+				int jfail2 = emit_jcc(0x4);
+				c_.mov64r_memd8(r0, 4, 40);
+				c_.mov64r_memd8(r1, 4, 48);
+				c_.alu_rm64_imm32(r1, 0, 288);
+				call(Libc::FindFirstFileA);
+				c_.mov_memd8_64r(4, 56, 0);
+				c_.mov64r_memd8(r0, 4, 40);
+				call(Libc::Free);
+				c_.mov64r_memd8(0, 4, 56);
+				c_.cmp_rm64_imm32(0, -1);
+				int jfail3 = emit_jcc(0x4);
+				c_.mov64r_memd8(r2, 4, 48);
+				c_.mov64r_memd8(r1, 4, 56);
+				c_.mov_memd8_64r(r2, 0, r1);
+				c_.mov_memd8_imm32(r2, 8, 1);
+				c_.mov64r_rm64(0, r2);
+				int jdone = emit_jmp();
+				patch(jfail3);
+				c_.mov64r_memd8(r0, 4, 48);
+				call(Libc::Free);
+				patch(jfail2);
+				c_.mov64r_memd8(r0, 4, 40);
+				call(Libc::Free);
+				patch(jfail);
+				c_.xor_rm64_r64(0, 0);
+				patch(jdone);
+			} else {
+				begin(1, 32);
+				load(r0, 0);
+				call(Libc::Opendir);
+				c_.test_rm64_r64(0, 0);
+				int jfail = emit_jcc(0x4);
+				c_.mov_memd8_64r(4, 32, 0);            /* DIR* */
+				c_.mov64r_imm64(r0, 24);
+				call(Libc::Malloc);
+				c_.test_rm64_r64(0, 0);
+				int jfail2 = emit_jcc(0x4);
+				c_.mov64r_memd8(1, 4, 32);
+				c_.mov_memd8_64r(0, 0, 1);
+				c_.mov_memd8_imm32(0, 8, 0);
+				c_.mov_memd8_imm32(0, 16, 0);
+				int jdone = emit_jmp();
+				patch(jfail2);
+				c_.mov64r_memd8(0, 4, 32);
+				c_.mov64r_rm64(r0, 0);
+				call(Libc::Closedir);
+				patch(jfail);
+				c_.xor_rm64_r64(0, 0);
+				patch(jdone);
+			}
+		} else if (f == "__fs_readdir") {
+			need(1);
+			if (win) {
+				begin(1, 64);
+				size_t loop = c_.pos();
+				c_.mov64r_memd8(11, 4, 0);             /* r11 = state */
+				c_.mov64r_memd8(0, 11, 8);             /* flag */
+				c_.test_rm64_r64(0, 0);
+				int jret0 = emit_jcc(0x4);
+				c_.lea64r_memd8(r0, 11, 24);
+				c_.lea64r_memd8(r1, 11, 332);
+				c_.mov64r_imm64(r2, 260);
+				call(Libc::Strncpy);
+				c_.mov64r_memd8(11, 4, 0);
+				c_.mov64r_memd8(0, 11, 288);
+				c_.alu_rm64_imm32(0, 4, 0x10);
+				c_.test_rm64_r64(0, 0);
+				c_.setcc_r8(0x5, 0);
+				c_.movzx_r64_rm8(0, 0);
+				c_.mov_memd8_64r(11, 16, 0);
+				c_.mov64r_memd8(r0, 11, 0);
+				c_.lea64r_memd8(r1, 11, 288);
+				call(Libc::FindNextFileA);
+				test_eax();
+				int jhave = emit_jcc(0x5);
+				c_.mov64r_memd8(11, 4, 0);
+				c_.mov_memd8_imm32(11, 8, 0);
+				patch(jhave);
+				c_.mov64r_memd8(11, 4, 0);
+				c_.u8(0x41); c_.u8(0x0F); c_.u8(0xB6); c_.u8(0x43); c_.u8(0x18);  /* movzx eax,[r11+24] */
+				c_.u8(0x3C); c_.u8(0x2E);                                              /* cmp al,'.' */
+				int jne1 = emit_jcc(0x5);
+				c_.u8(0x41); c_.u8(0x0F); c_.u8(0xB6); c_.u8(0x43); c_.u8(0x19);
+				c_.u8(0x84); c_.u8(0xC0);                                              /* test al,al */
+				int jskip1 = emit_jcc(0x4);
+				c_.u8(0x3C); c_.u8(0x2E);
+				int jne2 = emit_jcc(0x5);
+				c_.u8(0x41); c_.u8(0x0F); c_.u8(0xB6); c_.u8(0x43); c_.u8(0x1A);
+				c_.u8(0x84); c_.u8(0xC0);
+				int jskip2 = emit_jcc(0x4);
+				patch(jne1);
+				patch(jne2);
+				c_.mov64r_memd8(11, 4, 0);
+				c_.lea64r_memd8(0, 11, 24);
+				int jdone = emit_jmp();
+				patch(jskip1);
+				patch(jskip2);
+				{
+					size_t jp = c_.jmp32();
+					c_.patch_u32(jp, static_cast<uint32_t>(static_cast<int32_t>(loop - (jp + 4))));
+				}
+				patch(jret0);
+				c_.xor_rm64_r64(0, 0);
+				patch(jdone);
+			} else {
+				begin(1, 64);
+				size_t loop = c_.pos();
+				c_.mov64r_memd8(11, 4, 0);             /* r11 = state */
+				c_.mov64r_memd8(r0, 11, 0);            /* DIR* */
+				call(Libc::Readdir);
+				c_.test_rm64_r64(0, 0);
+				int jret0 = emit_jcc(0x4);
+				c_.mov_memd8_64r(4, 32, 0);            /* dirent* */
+				c_.mov64r_memd8(r0, 4, 32);
+				c_.alu_rm64_imm32(r0, 0, 19);
+				{
+					size_t fp = c_.pos();
+					c_.lea64r_rip(r1);
+					size_t dp = c_.pos();
+					c_.u32(0);
+					str_patches_.push_back({dp, "."});
+				}
+				call(Libc::Strcmp);
+				test_eax();
+				int jdot1 = emit_jcc(0x4);
+				c_.mov64r_memd8(r0, 4, 32);
+				c_.alu_rm64_imm32(r0, 0, 19);
+				{
+					size_t fp = c_.pos();
+					c_.lea64r_rip(r1);
+					size_t dp = c_.pos();
+					c_.u32(0);
+					str_patches_.push_back({dp, ".."});
+				}
+				call(Libc::Strcmp);
+				test_eax();
+				int jdot2 = emit_jcc(0x4);
+				c_.mov64r_memd8(11, 4, 0);
+				c_.mov64r_memd8(0, 4, 32);
+				c_.mov_memd8_64r(11, 8, 0);
+				c_.u8(0x0F); c_.u8(0xB6); c_.u8(0x48); c_.u8(0x12);  /* movzx ecx,[rax+18] */
+				c_.u8(0x80); c_.u8(0xF9); c_.u8(0x04);              /* cmp cl,4 (DT_DIR) */
+				c_.u8(0x0F); c_.u8(0x94); c_.u8(0xC2);              /* sete dl */
+				c_.u8(0x0F); c_.u8(0xB6); c_.u8(0xD2);              /* movzx edx,dl */
+				c_.mov_memd8_64r(11, 16, 2);
+				c_.u8(0x48); c_.u8(0x8D); c_.u8(0x40); c_.u8(0x13);  /* lea rax,[rax+19] */
+				int jdone = emit_jmp();
+				patch(jdot1);
+				patch(jdot2);
+				{
+					size_t jp = c_.jmp32();
+					c_.patch_u32(jp, static_cast<uint32_t>(static_cast<int32_t>(loop - (jp + 4))));
+				}
+				patch(jret0);
+				c_.xor_rm64_r64(0, 0);
+				patch(jdone);
+			}
+		} else if (f == "__fs_dirent_is_dir") {
+			need(1);
+			begin(1, 0);
+			load(0, 0);
+			c_.test_rm64_r64(0, 0);
+			int jzero = emit_jcc(0x4);
+			c_.mov64r_memd8(0, 0, 16);
+			int jdone = emit_jmp();
+			patch(jzero);
+			c_.xor_rm64_r64(0, 0);
+			patch(jdone);
+		} else if (f == "__fs_closedir") {
+			need(1);
+			begin(1, 16);
+			load(r0, 0);
+			call(win ? Libc::FindClose : Libc::Closedir);
+			if (win) status_after_test();
+			c_.mov_memd8_64r(4, 32, 0);
+			load(r0, 0);
+			call(Libc::Free);
+			if (win) {
+				c_.mov64r_memd8(0, 4, 32);
+				c_.alu_rm64_imm32(0, 5, 1);
+			} else {
+				c_.mov64r_memd8(0, 4, 32);
+			}
+		} else {
+			failArgs();
+		}
+
+		c_.restore_rsp_r15();
+		known_const_.clear();
+	}
+
 	void NativeGen::gen_builtin_call(Call& n) {
-		/* ── D3 · 原子操作 ──────────────────────────────────────────
+		if (n.callee.rfind("__fs_", 0) == 0) {
+			gen_fs_builtin(n);
+			return;
+		}		/* ── D3 · 原子操作 ──────────────────────────────────────────
 		   lock 前缀保证多核下的原子性。编码（x86-64，64 位操作数）:
 		     lock add    [rbx],rcx : F0 48 01 0B
 		     lock xadd   [rbx],rcx : F0 48 0F C1 0B   （rcx ← 原值）
@@ -15226,7 +15914,7 @@ struct LoopOptimizer {
 		c_.save_rsp_r15();
 			c_.align_rsp16();
 			size_t call_pos = c_.call_rip();   /* 返回 disp32 字段位置 */
-			pe_iat_patches_.push_back({call_pos, 1});
+			pe_iat_patches_.push_back({call_pos, target_->libcIndex(Libc::Exit)});
 			c_.u8(0xCC);                       /* ExitProcess 不返回 */
 			return;
 		}
@@ -15337,9 +16025,9 @@ struct LoopOptimizer {
 			if (i * 8 <= 127) c_.mov_memd8_64r(4, static_cast<int8_t>(i * 8), 0);
 			else c_.mov_memd32_64r(4, static_cast<int32_t>(i * 8), 0);
 		}
-		auto emit_import_call = [&](int kind) {
+		auto emit_import_call = [&](Libc fn) {
 			size_t at = c_.call_rip();
-			pe_iat_patches_.push_back({at, kind});
+			pe_iat_patches_.push_back({at, target_->libcIndex(fn)});
 		};
 		if (n.callee == "__byte_at") {
 			c_.u8(0x48);
@@ -15378,7 +16066,7 @@ struct LoopOptimizer {
 		} else if (n.callee == "__command_line") {
 			/* GetCommandLineA：返回进程完整命令行（ANSI，含 argv[0]）。
 			   旧实现误接到 VirtualAlloc，导致 __command_line() 恒为 0。 */
-			emit_import_call(12);
+			emit_import_call(Libc::GetCommandLineA);
 		} else if (n.callee == "__file_open") {
 			c_.u8(0x48);
 			c_.u8(0x8B);
@@ -15389,7 +16077,7 @@ struct LoopOptimizer {
 			size_t mode_pos = c_.pos();
 			c_.u32(0);
 			str_patches_.push_back({mode_pos, "wb"});
-			emit_import_call(4);
+			emit_import_call(Libc::Fopen);
 		} else if (n.callee == "__file_write") {
 			c_.u8(0x48);
 			c_.u8(0x8B);
@@ -15411,14 +16099,14 @@ struct LoopOptimizer {
 			c_.u8(0x4C);
 			c_.u8(0x24);
 			c_.u8(0x00);
-			emit_import_call(6);
+			emit_import_call(Libc::Fwrite);
 		} else if (n.callee == "__file_close") {
 			c_.u8(0x48);
 			c_.u8(0x8B);
 			c_.u8(0x0C);
 			c_.u8(0x24);
 			c_.mov64r_rm64(1, 0);
-			emit_import_call(7);
+			emit_import_call(Libc::Fclose);
 		} else {
 			c_.u8(0x4C);
 			c_.u8(0x8B);
@@ -15439,7 +16127,7 @@ struct LoopOptimizer {
 			size_t mode_pos = c_.pos();
 			c_.u32(0);
 			str_patches_.push_back({mode_pos, n.callee == "__read_file" ? "rb" : "wb"});
-			emit_import_call(4);
+			emit_import_call(Libc::Fopen);
 			c_.u8(0x48);
 			c_.u8(0x85);
 			c_.u8(0xC0);
@@ -15459,14 +16147,14 @@ struct LoopOptimizer {
 			c_.u8(0x4D);
 			c_.u8(0x89);
 			c_.u8(0xE1);
-			emit_import_call(n.callee == "__read_file" ? 5 : 6);
+			emit_import_call(n.callee == "__read_file" ? Libc::Fread : Libc::Fwrite);
 			c_.u8(0x49);
 			c_.u8(0x89);
 			c_.u8(0xC6);
 			c_.u8(0x4C);
 			c_.u8(0x89);
 			c_.u8(0xE1);
-			emit_import_call(7);
+			emit_import_call(Libc::Fclose);
 			c_.u8(0x4C);
 			c_.u8(0x89);
 			c_.u8(0xF0);
@@ -15909,6 +16597,54 @@ bool NativeGen::gen_binary_wide(Binary& n) {
 	if (!isArith && !isCmp) return false;
 	if (isDblExpr(n.lhs) || isDblExpr(n.rhs)) return false;
 
+	/* ── 窄值快速路径 ─────────────────────────────────────────────
+	   若两操作数都证明恒在 int64 内，其 128 位表示就是 64 位值的
+	   符号扩展，运算结果也必然窄。此时直接走普通 64 位指令：
+	   省掉 adc / imul 交叉项、影子高位槽读写与成对 push/pop，
+	   速度回到与不开 -wide 同一量级。正确性由 narrowRng 的
+	   区间证明保证——证不出就落到下面的完整 128 位通路。 */
+	if (exprNarrow(*n.lhs) && exprNarrow(*n.rhs)) {
+		/* 整个窄值子表达式走 64 位通路：临时关掉 wide_mode_，
+		   gen_expr 便不再 load 影子高位、赋值也不再 store 高位，
+		   嵌套 Binary 同样自动走普通快速路径。出口由 WmGuard 恢复。 */
+		bool savedWide = wide_mode_;
+		wide_mode_ = false;
+		struct WmGuard { NativeGen* g; bool v; ~WmGuard() { g->wide_mode_ = v; } } wm{this, savedWide};
+		(void)wm;
+		gen_expr(*n.lhs);                    /* rax = lo_l */
+		c_.push_r(0);
+		gen_expr(*n.rhs);                    /* rax = lo_r */
+		c_.pop_r(3);                         /* rbx = lo_l */
+		if (op == "+") {
+			c_.u8(0x48); c_.u8(0x01); c_.u8(0xC3);    /* add rbx, rax */
+			c_.mov64r_rm64(0, 3);
+		} else if (op == "-") {
+			c_.u8(0x48); c_.u8(0x29); c_.u8(0xC3);    /* sub rbx, rax */
+			c_.mov64r_rm64(0, 3);
+		} else if (op == "*") {
+			c_.imul_r64_rm64(0, 3);                   /* rax = lo_l * lo_r */
+		} else {
+			/* 窄值比较用有符号条件码（两个操作数符号可能不同） */
+			c_.cmp_r64_rm64(3, 0);
+			int cc = 0;
+			if      (op == "==") cc = 0x4;            /* sete  */
+			else if (op == "!=") cc = 0x5;            /* setne */
+			else if (op == "<")  cc = 0xC;            /* setl  */
+			else if (op == ">")  cc = 0xF;            /* setg  */
+			else if (op == "<=") cc = 0xE;            /* setle */
+			else if (op == ">=") cc = 0xD;            /* setge */
+			c_.setcc_r8(cc, 0);
+			c_.movzx_r64_rm8(0, 0);
+			c_.xor_rm64_r64(11, 11);
+			known_const_.clear();
+			return true;
+		}
+		c_.mov64r_rm64(11, 0);               /* r11 = sign_extend(rax) */
+		emit_sar_imm8(11, 63);
+		known_const_.clear();
+		return true;
+	}
+
 	gen_expr(*n.lhs);                    /* rax = lo_l, r11 = hi_l */
 	c_.push_r(11);
 	c_.push_r(0);
@@ -15956,68 +16692,53 @@ bool NativeGen::gen_binary_wide(Binary& n) {
 		known_const_.clear();
 		return true;
 	}
-	/* ── 128 位比较 ── */
-	/* cmp rcx(hi_l), r11(hi_r) */
-	c_.u8(0x49); c_.u8(0x39); c_.u8(0xD9);                 /* cmp rcx, r11 */
-	if (op == "<") {
-		int jl = emit_jcc(0xC);                            /* hi_l < hi_r → 真 */
-		int jg = emit_jcc(0xF);                            /* hi_l > hi_r → 假 */
-		int jz2 = emit_jcc(0x4);                           /* 相等 → 比低位 */
-		patch(jl);
-		/* 高位不等且非小于 → 假 */
-		c_.xor_rm64_r64(0, 0);
-		int jend = emit_jmp();
-		patch(jg);
-		c_.xor_rm64_r64(0, 0);
-		int jend2 = emit_jmp();
-		patch(jz2);
-		(void)jend2;
-		c_.u8(0x48); c_.u8(0x39); c_.u8(0xC3);             /* cmp rbx, rax (无符号) */
-		emit_setcc(0x2, 0);                                /* setb al */
-		c_.movzx_r64_rm8(0, 0);
-		patch(jend);
-		return true;
+	/* ── 128 位比较 ──
+	   高位相等时符号位必然相同，此时低位的无符号序即真值序。
+	   六个比较共用一个 jcc 模板：高位条件 jDecide 直接定结果，
+	   相等则落到低位 setcc，其余顺序流取反值。这样避免各分支
+	   各自回填跳转造成错配（原实现就漏回填了 jend2）。 */
+	{
+		auto finishCmp = [&](int jDecide, int decVal, bool loRev, int loCc) {
+			/* 三分支语义（cmp rcx=hi_l, r11=hi_r 之后）:
+			   ① 高位满足 jDecide   → 结果 = decVal
+			   ② 高位相等 (je)      → 比低位, setcc(loCc)
+			   ③ 其余               → 结果 = 1-decVal
+			   原实现把 je 回填到"决策值块", 且低位比较块被当成顺序流,
+			   导致 ② 永远输出 decVal —— 全部 < > <= >= 恒真。 */
+			int d = emit_jcc(jDecide);        /* → ① 决策值 */
+			int e = emit_jcc(0x4);            /* → ② 低位比较 */
+			/* ③ 顺序流: 取反值 = 1 - decVal */
+			if (decVal) { c_.xor_rm64_r64(0, 0); }
+			else        { c_.u8(0xB8); c_.u32(1); }
+			int endInv = emit_jmp();
+			patch(d);
+			/* ① 决策值块 */
+			if (decVal) { c_.u8(0xB8); c_.u32(1); }
+			else        { c_.xor_rm64_r64(0, 0); }
+			int endDec = emit_jmp();
+			patch(e);
+			/* ② 低位比较块: 高位相等, 用低位定序 */
+			if (loRev) { c_.u8(0x48); c_.u8(0x39); c_.u8(0xD8); } /* cmp rax, rbx */
+			else       { c_.u8(0x48); c_.u8(0x39); c_.u8(0xC3); } /* cmp rbx, rax */
+			emit_setcc(loCc, 0);
+			c_.movzx_r64_rm8(0, 0);
+			patch(endInv);
+			patch(endDec);
+		};
+		/* cmp rcx(hi_l), r11(hi_r)
+		   0x4C=REX(0100 W=1 R=1 X=0 B=0): R=1 让 reg=011 指 r11,
+		   B=0 让 r/m=001 指 rcx。0x39=cmp r/m64,r64,
+		   0xD9=modrm(11, reg=011, rm=001) → cmp rcx, r11。
+		   原 0x49(REX.B=1) 把 r/m 解成 r9, 比较寄存器错误。 */
+		c_.u8(0x4C); c_.u8(0x39); c_.u8(0xD9);
+		if (op == "<")  { finishCmp(0xC, 1, false, 0x2); return true; }  /* jl / setb  */
+		if (op == "<=") { finishCmp(0xC, 1, false, 0x6); return true; }  /* jl / setbe */
+		if (op == ">")  { finishCmp(0xF, 1, true,  0x2); return true; }  /* jg / setb  */
+		if (op == ">=") { finishCmp(0xF, 1, true,  0x6); return true; }  /* jg / setbe */
+		if (op == "==") { finishCmp(0x5, 0, false, 0x4); return true; }  /* jne / sete  */
+		if (op == "!=") { finishCmp(0x5, 1, false, 0x5); return true; }  /* jne / setne */
 	}
-	if (op == ">") {
-		int jg2 = emit_jcc(0xF);                           /* hi_l > hi_r → 真 */
-		int jl2 = emit_jcc(0xC);                           /* hi_l < hi_r → 假 */
-		patch(jg2);
-		c_.u8(0xB8); c_.u32(1);
-		int jend = emit_jmp();
-		patch(jl2);
-		c_.xor_rm64_r64(0, 0);
-		int jend2 = emit_jmp();
-		/* 高位相等 */
-		c_.u8(0x48); c_.u8(0x39); c_.u8(0xD8);             /* cmp rax, rbx → 反转比较 */
-		emit_setcc(0x2, 0);                                /* rax < rbx → setb */
-		c_.movzx_r64_rm8(0, 0);
-		patch(jend);
-		patch(jend2);
-		return true;
-	}
-	if (op == "==") {
-		int jne = emit_jcc(0x5);
-		c_.u8(0x48); c_.u8(0x39); c_.u8(0xC3);             /* cmp rbx, rax */
-		emit_setcc(0x4, 0);
-		c_.movzx_r64_rm8(0, 0);
-		int jend = emit_jmp();
-		patch(jne);
-		c_.xor_rm64_r64(0, 0);
-		patch(jend);
-		return true;
-	}
-	if (op == "!=") {
-		int jne = emit_jcc(0x5);
-		c_.u8(0x48); c_.u8(0x39); c_.u8(0xC3);
-		emit_setcc(0x5, 0);
-		c_.movzx_r64_rm8(0, 0);
-		int jend = emit_jmp();
-		patch(jne);
-		c_.u8(0xB8); c_.u32(1);
-		patch(jend);
-		return true;
-	}
-	return false;                                           /* <= >= 走通用路径 */
+	return false;
 }
 
 bool NativeGen::indexProven(const Expr& idx, int64_t len) const {
@@ -16411,7 +17132,7 @@ void NativeGen::gen_yield_stmt(wei::ast::YieldStmt& n) {
 					c_.save_rsp_r15();
 					c_.align_rsp16();
 					size_t cp = c_.call_rip();                  /* ExitProcess */
-					pe_iat_patches_.push_back({cp, 1});
+					pe_iat_patches_.push_back({cp, target_->libcIndex(Libc::Exit)});
 					c_.u8(0xCC);
 				} else {
 					emit_return_epilogue();    /* rax 已是负错误码 */
@@ -16534,8 +17255,13 @@ void NativeGen::gen_yield_stmt(wei::ast::YieldStmt& n) {
 			}
 			void operator()(Binary& n) {
 				/* 编译期证明「必然溢出」→ 直接报错，不等运行时、更不静默回绕。
-				   对标 Rust release 的默认 wrapping 行为。 */
-				self->checkProvenOverflow(n);
+				   对标 Rust release 的默认 wrapping 行为。
+				   -wide 下 int 是 128 位，int64 溢出不再是错误：若仍做这道
+				   检查，2^63-1 + 1 会被误判成 E0503，宽算术无从谈起。 */
+				if (!self->wide_mode_) self->checkProvenOverflow(n);
+				/* 真正的 128 位通路。必须排在下面所有 64 位常量折叠与快捷
+				   路径之前——那些路径读不到影子高位槽，接在前面会静默算错。 */
+				if (self->wide_mode_ && self->gen_binary_wide(n)) return;
 				const std::string& op = n.op;
 				/* 无分支 && / ||: 两侧可安全推测时，一条 and/or 取代两次跳转 */
 				static const bool cq = getenv("WEI_NO_CQ") == nullptr;   /* A/B 测量用 */
@@ -17105,6 +17831,9 @@ void NativeGen::gen_yield_stmt(wei::ast::YieldStmt& n) {
 			void operator()(Input& n) {
 				self->target_->emitInput(*self, n);
 			}
+			void operator()(Pause& n) {
+				self->target_->emitPause(*self, n);
+			}
 			void operator()(IndexExpr& n) {
 				auto& vi = self->resolve_var(n.name);
 				if (vi.array_len > 0) {
@@ -17367,10 +18096,9 @@ void NativeGen::gen_yield_stmt(wei::ast::YieldStmt& n) {
 					throw std::runtime_error("continue 必须出现在循环内 at "
 					                         + std::to_string(n.line) + ":" + std::to_string(n.col));
 				}
-				size_t tgt = self->cont_.back();
-				self->c_.u8(0xE9);
-				int32_t d = static_cast<int32_t>(tgt - (self->c_.pos() + 4));
-				self->c_.u32(static_cast<uint32_t>(d));
+				/* 发一条占位 jmp，记入 label，稍后由所在循环回填到正确目标
+				   （while=循环顶部；for=step 段）。 */
+				self->cont_.back().push_back(self->emit_jmp());
 			}
 			void operator()(AssignStmt& n) {
 				/* ── D1: 编译期证明「本循环内该累加器不可能溢出」──────
@@ -17703,6 +18431,24 @@ void NativeGen::gen_yield_stmt(wei::ast::YieldStmt& n) {
 					                         + std::to_string(n.line) + ":" + std::to_string(n.col));
 				}
 				self->gen_expr(*n.value);
+				/* ── -wide: 高位同步回影子槽 ─────────────────────────
+				   gen_expr 约定 rax=lo / r11=hi。任何 store 路径（含循环
+				   寄存器驻留的提前 return）之后都必须把 hi 写回影子槽，
+				   否则下次读该变量拿到陈旧高位，128 位 adc 直接算错。
+				   用 RAII 覆盖本函数所有 return 分支。 */
+				struct WideHiGuard {
+					NativeGen* g; std::string name; bool on;
+					WideHiGuard(NativeGen* g_, const std::string& n, bool on_) : g(g_), name(n), on(on_) {}
+					~WideHiGuard() {
+						if (!on) return;
+						g->emit_global_load(11, g->wide_tmp_slot_);
+						g->emit_global_store(g->wideHiSlot(name), 11);
+					}
+				} wideHi(self, n.name,
+				         self->wide_mode_ && !n.target
+				         && !self->acc_abs_bound_.count(n.name)   /* 循环内已证窄：出口统一同步 */
+				         && self->isWideIntVar(n.name));
+				if (wideHi.on) self->emit_global_store(self->wide_tmp_slot_, 11);
 				if (vi.is_local) {
 					if (!self->fast_loop_var_.empty() && n.name == self->fast_loop_var_) {
 						self->c_.mov64r_rm64(self->fast_loop_reg_, 0);
@@ -18420,6 +19166,9 @@ void NativeGen::gen_yield_stmt(wei::ast::YieldStmt& n) {
 			}
 			bool try_while_promote(WhileStmt& n) {
 				if (self->bodyHasJump(n.body)) return false;
+				/* -wide: 影子高位槽活在内存里，寄存器提升只搬 lo 不搬 hi，
+				   会让循环内 adc 读到陈旧高位。宽模式一律不走此路径。 */
+				if (self->wide_mode_) return false;
 				/* 诊断开关: WEI_NO_PROMOTE=1 关闭寄存器提升。
 				   用于区分"提升路径"与"通用路径"的正确性问题 ——
 				   这类 bug 表现为结果错或崩溃，没有开关很难二分。 */
@@ -18601,6 +19350,14 @@ void NativeGen::gen_yield_stmt(wei::ast::YieldStmt& n) {
 				for (auto& kv : self->loop_reg_vars_) {
 					int32_t dd = static_cast<int32_t>(-8 * static_cast<int>(kv.first + 1));
 					self->c_.mov_memd8_64r(5, dd, kv.second);
+					if (self->wide_narrow_loop_) {
+						auto itn = self->wide_narrow_slot_name_.find(static_cast<int>(kv.first));
+						if (itn != self->wide_narrow_slot_name_.end()) {
+							self->c_.mov64r_rm64(11, kv.second);      /* r11 = lo */
+							self->emit_sar_imm8(11, 63);               /* hi = sign_extend(lo) */
+							self->emit_global_store(self->wideHiSlot(itn->second), 11);
+						}
+					}
 				}
 				self->clearLoopRegs();
 				return true;
@@ -18628,14 +19385,21 @@ void NativeGen::gen_yield_stmt(wei::ast::YieldStmt& n) {
 				   证明成功返回被豁免的累加器变量名，作用域严格限定在
 				   **本条 while 的整个生成期间**（含所有优化分支），
 				   退出即恢复，不会泄漏到循环外或别的循环。 */
+				auto oldAbsBound = self->acc_abs_bound_;
 				auto provedAcc = self->proveAccumNoOverflow(n);
 				struct AccGuard {
 					NativeGen* g; std::set<std::string> old;
-					AccGuard(NativeGen* g_, const std::set<std::string>& v) : g(g_), old(g_->active_ovf_free_vars_) {
+					std::map<std::string, wei_i128> oldBound;
+					AccGuard(NativeGen* g_, const std::set<std::string>& v,
+					         const std::map<std::string, wei_i128>& b)
+					    : g(g_), old(g_->active_ovf_free_vars_), oldBound(b) {
 						for (auto& x : v) g->active_ovf_free_vars_.insert(x);
 					}
-					~AccGuard() { g->active_ovf_free_vars_ = old; }
-				} accGuard(self, provedAcc);
+					~AccGuard() {
+						g->active_ovf_free_vars_ = old;
+						g->acc_abs_bound_ = oldBound;
+					}
+				} accGuard(self, provedAcc, oldAbsBound);
 				/* ── 边界检查消除的准备 ──
 				   从 `while (i < X)` 推出 i 的上界。
 				   X 可以是字面量，**也可以是常量传播已知的变量**
@@ -18717,21 +19481,73 @@ void NativeGen::gen_yield_stmt(wei::ast::YieldStmt& n) {
 					if (trace_loop) fprintf(stderr, "[loop] line %d -> %s\n", n.line, nm);
 					return true;
 				};
+				/* ── -wide 窄循环优化 ───────────────────────────────────────
+				   若循环体所有赋值目标都被 proveAccumNoOverflow 证明全程
+				   在 int64 内，则 128 位值等价于 lo 的符号扩展。此时临时
+				   关闭 wide_mode_ 走 normal 的寄存器提升/LEA 路径，出口
+				   再把 hi 槽同步为 lo 的符号扩展 —— 既拿到 normal 的速度，
+				   又保持 128 位语义正确。 */
+				bool enterWideNarrow = false;
+				if (self->wide_mode_ && !provedAcc.empty()) {
+					std::set<std::string> targets;
+					std::function<void(const std::vector<Stmt>&)> scanT =
+					    [&](const std::vector<Stmt>& v) {
+						for (auto& st : v) {
+							if (auto* as = std::get_if<AssignStmt>(&st)) {
+								if (!as->target) targets.insert(as->name);
+							} else if (auto* ifs = std::get_if<IfStmt>(&st)) {
+								scanT(ifs->then_body); scanT(ifs->else_body);
+							}
+						}
+					};
+					scanT(n.body);
+					bool allProved = !targets.empty();
+					for (auto& t : targets) if (!provedAcc.count(t)) { allProved = false; break; }
+					/* 条件变量也必须已证窄（i < n 的 i） */
+					if (allProved) {
+						if (auto* cb = std::get_if<Binary>(n.cond.get())) {
+							if (auto* id = std::get_if<Ident>(cb->lhs.get()))
+								if (!provedAcc.count(id->name)) allProved = false;
+						} else allProved = false;
+					}
+					enterWideNarrow = allProved;
+				}
+				auto oldWN = self->wide_narrow_loop_;
+				auto oldWNMap = self->wide_narrow_slot_name_;
+				struct WnGuard {
+					NativeGen* g; bool oldWide, oldNarrow;
+					std::map<int, std::string> oldMap;
+					bool active;
+					WnGuard(NativeGen* g_, bool w, bool nw, const std::map<int, std::string>& m, bool a)
+					  : g(g_), oldWide(w), oldNarrow(nw), oldMap(m), active(a) {
+						if (active) { g->wide_mode_ = false; g->wide_narrow_loop_ = true; }
+					}
+					void restoreWide() { if (active) { g->wide_mode_ = oldWide; active = false; } }
+					~WnGuard() {
+						g->wide_mode_ = oldWide;
+						g->wide_narrow_loop_ = oldNarrow;
+						g->wide_narrow_slot_name_ = oldMap;
+					}
+				} wnGuard(self, self->wide_mode_, oldWN, oldWNMap, enterWideNarrow);
+				if (enterWideNarrow) {
+					for (auto& nm : provedAcc) {
+						auto& vi = self->resolve_var(nm);
+						self->wide_narrow_slot_name_[(int)vi.slot] = nm;
+					}
+				}
 				if (self->wide_mode_) { /* fallthrough to generic path */ }
 				else
-				/* 闭式解分类: 交给独立模块 LoopOptimizer 调度
-				   （等差/步长等差/倒计数/平方和，见 loopopt.cpp）
-				   仅 opt_ 时启用 —— 它会把 O(n) 循环整体替换为 O(1) 算术，
-				   属于算法级替换，是 -no-opt 要关闭的部分。 */
-				/* 处理端分层: 语义层闭式解永远生效（语言语义要求），
-				   优化层（SIMD 向量化等）才受 -no-opt 控制。 */
-				if (!self->bodyHasJump(n.body) && LoopOptimizer::runSemantic(*self, n)) { hit("semantic_closed_form"); return; }
-				if (self->opt_ && !self->bodyHasJump(n.body) && LoopOptimizer::runOpt(*self, n)) { hit("opt_simd"); return; }
+				if (!enterWideNarrow && !self->bodyHasJump(n.body) && LoopOptimizer::runSemantic(*self, n)) { hit("semantic_closed_form"); return; }
+				if (!enterWideNarrow && self->opt_ && !self->bodyHasJump(n.body) && LoopOptimizer::runOpt(*self, n)) { hit("opt_simd"); return; }
 				/* U=4 展开 + 归纳变量。属于"代码质量"层，no-opt 下同样启用
 				   —— 它不改变算法复杂度，只是把每轮要做的事压缩得更紧。 */
-				if (try_while_unroll4(n)) { hit("unroll4"); return; }
-				if (try_while_iv_opt(n)) { hit("iv_opt"); return; }
+				if (!enterWideNarrow && try_while_unroll4(n)) { hit("unroll4"); return; }
+				if (!enterWideNarrow && try_while_iv_opt(n)) { hit("iv_opt"); return; }
 				if (try_while_promote(n)) { hit("PROMOTE_REG"); return; }
+				/* promote 未命中：恢复 wide_mode_，回退到正常的 wide 路径，
+				   避免后续 64 位快速路径写出不含高位同步的结果。 */
+				if (enterWideNarrow) wnGuard.restoreWide();
+				if (try_while_fast_cond(n)) { hit("fast_cond"); return; }
 				if (try_while_fast_cond(n)) { hit("fast_cond"); return; }
 				/* 循环旋转: 顶部测试循环每轮 2 次分支（条件跳 + 回跳），
 				   旋转后每轮只有 1 次向后分支。无 break/continue 才能做。 */
@@ -18739,11 +19555,13 @@ void NativeGen::gen_yield_stmt(wei::ast::YieldStmt& n) {
 				hit("GENERIC_STACK_SLOTS");
 				size_t start = self->c_.pos();
 				self->brk_.emplace_back();
-				self->cont_.push_back(start);
+				self->cont_.emplace_back();
 				self->gen_expr(*n.cond);
 				self->c_.cmp_rm64_imm32(0, 0);
 				int jmp_exit = self->emit_jcc(0x4);  /* je */
 				self->gen_block(n.body);
+				/* continue 目标 = 循环顶部（条件判断处） */
+				for (int cl : self->cont_.back()) self->patch_to(cl, start);
 				/* jmp back */
 				self->c_.u8(0xE9);
 				int32_t back = static_cast<int32_t>(start - (self->c_.pos() + 4));
@@ -18755,12 +19573,17 @@ void NativeGen::gen_yield_stmt(wei::ast::YieldStmt& n) {
 			}
 			void operator()(ForStmt& n) {
 				self->loop_depth_++;
+				/* 含 break/continue 的循环体绝不能走特化路径：那些路径重建循环
+				   结构（闭式/展开/归纳变量/快速寄存器循环），没有 brk_/cont_
+				   回填点，break/continue 发出的 jmp 会悬空或跳错位置。
+				   一律退化到本函数末尾的通用路径（那里维护 brk_/cont_）。 */
+				bool hasJump = self->bodyHasJump(n.body);
 				/* Try compile-time algorithm replacement (sum/LCG patterns) */
-				if (self->try_sum_pattern(n)) return;
-				if (self->try_lcg_pe_loop(n)) return;
-				if (self->try_trial_div_loop(n)) return;
-				if (self->try_cubic_sum_eq(n)) return;
-				if (self->try_linear_fold_var(n)) return;
+				if (!hasJump && self->try_sum_pattern(n)) return;
+				if (!hasJump && self->try_lcg_pe_loop(n)) return;
+				if (!hasJump && self->try_trial_div_loop(n)) return;
+				if (!hasJump && self->try_cubic_sum_eq(n)) return;
+				if (!hasJump && self->try_linear_fold_var(n)) return;
 				bool fast = false;
 				std::string loop_var;
 				int64_t init_val = 0, end_val = 0;
@@ -18857,7 +19680,7 @@ void NativeGen::gen_yield_stmt(wei::ast::YieldStmt& n) {
 						}
 					}
 				}
-				if (fast) {
+				if (fast && !hasJump) {
 					if (!bodyHasLoop(n.body) && n.body.size() == 1) {
 						if (self->try_chainmul(n)) return;
 						if (self->try_mul_const_loop(n)) return;
@@ -19243,11 +20066,17 @@ void NativeGen::gen_yield_stmt(wei::ast::YieldStmt& n) {
 					}
 				}
 				size_t cond_pos = self->c_.pos();
+				self->brk_.emplace_back();
+				self->cont_.emplace_back();
 				if (n.cond) {
 					self->gen_expr(*n.cond);
 					self->c_.cmp_rm64_imm32(0, 0);
 					int jmp_exit = self->emit_jcc(0x4);  /* je */
 					self->gen_block(n.body);
+					/* continue 目标 = step 段（body 之后）。先记地址，
+					   生成 step 之前回填 continue label。 */
+					size_t step_pos = self->c_.pos();
+					for (int cl : self->cont_.back()) self->patch_to(cl, step_pos);
 					if (n.step) {
 						self->gen_expr(*n.step);
 					}
@@ -19257,10 +20086,17 @@ void NativeGen::gen_yield_stmt(wei::ast::YieldStmt& n) {
 					self->patch(jmp_exit);
 				} else {
 					self->gen_block(n.body);
+					/* 无 step 的 for：continue 目标 = 回跳点 */
+					size_t step_pos = self->c_.pos();
+					for (int cl : self->cont_.back()) self->patch_to(cl, step_pos);
 					self->c_.u8(0xE9);
 					int32_t back = static_cast<int32_t>(cond_pos - (self->c_.pos() + 4));
 					self->c_.u32(static_cast<uint32_t>(back));
 				}
+				/* break 目标 = 循环出口（当前位置，回跳/出口跳转之后） */
+				for (int bp : self->brk_.back()) self->patch(bp);
+				self->brk_.pop_back();
+				self->cont_.pop_back();
 				self->loop_depth_--;
 			}
 			void operator()(LoopStmt& n) {
@@ -20297,19 +21133,59 @@ void NativeGen::gen_yield_stmt(wei::ast::YieldStmt& n) {
 		if (N <= iv0) return result;
 		wei_i128 trip = wei_i128(N) - wei_i128(iv0);
 		if (trip <= 0 || trip > wei_i128(INT64_MAX)) return result;
+		/* 临时登记归纳变量上界：证明累加器增量（如 s = s + i*3 - 7）
+		   时 narrowRng 需要知道 i 的范围。正式的 noteIdxUB 在 while
+		   生成稍后才做，这里先登记、离开本函数即恢复。 */
+		auto oldUbIt = idx_ub_.find(cid->name);
+		bool hadOldUb = oldUbIt != idx_ub_.end();
+		int64_t oldUbVal = hadOldUb ? oldUbIt->second : 0;
+		idx_ub_[cid->name] = N;
+		struct UbRestore {
+			NativeGen* g; std::string n; bool had; int64_t v;
+			~UbRestore() { if (had) g->idx_ub_[n] = v; else g->idx_ub_.erase(n); }
+		} ubRestore{this, cid->name, hadOldUb, oldUbVal};
+		(void)ubRestore;
 		/* 两遍一致: 第二遍直接复用第一遍的证明结论。
 		   key 含函数名/trip/循环体大小，避免不同循环串味。 */
 		std::string proofKey = cur_qualname_ + "|" + std::to_string((long long)trip)
 		                     + "|" + std::to_string(w.body.size());
 		if (gen_pass_ == 2) {
 			auto cached = acc_proof_cache_.find(proofKey);
-			if (cached != acc_proof_cache_.end()) return cached->second;
+			if (cached != acc_proof_cache_.end()) {
+				auto bc = acc_bound_cache_.find(proofKey);
+				if (bc != acc_bound_cache_.end())
+					for (auto& kv : bc->second) acc_abs_bound_[kv.first] = kv.second;
+				return cached->second;
+			}
 		}
 
 		/* 扫描循环体：严格形态 + 收集所有 `v = v ± X` 候选。
 		   同一变量可能有多条（如计数器 +1 与 -C 回绕），其绝对增量
 		   必须**求和**才是对 |v| 上界的保守估计，不能只证一条。 */
-		struct Cand { std::string name; const Expr* rhs; };
+		struct Cand { std::string name; NarrowRng inc; };
+		/* 识别 `v = v ± X ± Y ...` 形态并算出增量区间。
+		   过去只认顶层 lhs 恰为 v，`s = s + i*3 - 7` 这种最常见写法
+		   整条被误判为 nonSelfWrites，导致 s 永远拿不到溢出豁免，
+		   -wide 也就无法为它走 64 位快速路径。 */
+		std::function<bool(const Expr&, const std::string&, NarrowRng&, int)> accumInc =
+		    [&](const Expr& e, const std::string& self, NarrowRng& inc, int depth) -> bool {
+				if (depth > 8) return false;
+				auto* b = std::get_if<Binary>(&e);
+				if (!b || (b->op != "+" && b->op != "-")) return false;
+				NarrowRng left;
+				if (auto* id = std::get_if<Ident>(b->lhs.get())) {
+					if (id->name != self) return false;
+					left.lo = left.hi = 0; left.ok = true;
+				} else {
+					if (!accumInc(*b->lhs, self, left, depth + 1)) return false;
+				}
+				auto right = narrowRng(*b->rhs, depth + 1);
+				if (!right.ok) return false;
+				if (b->op == "+") { inc.lo = left.lo + right.lo; inc.hi = left.hi + right.hi; }
+				else              { inc.lo = left.lo - right.hi; inc.hi = left.hi - right.lo; }
+				inc.ok = true;
+				return true;
+			};
 		std::vector<Cand> cands;
 		std::set<std::string> nonSelfWrites;
 		bool bad = false;
@@ -20327,8 +21203,9 @@ void NativeGen::gen_yield_stmt(wei::ast::YieldStmt& n) {
 						auto* c = b ? std::get_if<IntLit>(b->rhs.get()) : nullptr;
 						if (!selfPlus || b->op != "+" || !c || c->value <= 0) { bad = true; return; }
 					}
-					if (selfPlus && b && (b->op == "+" || b->op == "-") && b->rhs)
-						cands.push_back({as->name, b->rhs.get()});
+					NarrowRng inc;
+					if (accumInc(*as->value, as->name, inc, 0))
+						cands.push_back({as->name, inc});
 					else
 						nonSelfWrites.insert(as->name);   /* s=常量 等: 初值不可靠 */
 				}
@@ -20350,9 +21227,8 @@ void NativeGen::gen_yield_stmt(wei::ast::YieldStmt& n) {
 		std::map<std::string, wei_i128> sumMx;
 		std::set<std::string> disqualified;
 		for (auto& c : cands) {
-			Rng xr = rngOf(*c.rhs);
-			if (!xr.bounded || !xr.ok) { disqualified.insert(c.name); continue; }
-			wei_i128 mx = absv(xr.lo) > absv(xr.hi) ? absv(xr.lo) : absv(xr.hi);
+			if (!c.inc.ok) { disqualified.insert(c.name); continue; }
+			wei_i128 mx = absv(c.inc.lo) > absv(c.inc.hi) ? absv(c.inc.lo) : absv(c.inc.hi);
 			sumMx[c.name] += mx;
 		}
 		auto pw = loop_pre_writes_.find(&w);
@@ -20370,8 +21246,17 @@ void NativeGen::gen_yield_stmt(wei::ast::YieldStmt& n) {
 			if (bound > wei_i128(INT64_MAX)) continue;
 			proofNote("循环变量不可能溢出", w.line);
 			result.insert(kv.first);
+			acc_abs_bound_[kv.first] = bound;
 		}
-		if (gen_pass_ == 1) acc_proof_cache_[proofKey] = result;
+		if (gen_pass_ == 1) {
+			acc_proof_cache_[proofKey] = result;
+			std::map<std::string, wei_i128> bmap;
+			for (auto& nm : result) {
+				auto bi = acc_abs_bound_.find(nm);
+				if (bi != acc_abs_bound_.end()) bmap[nm] = bi->second;
+			}
+			acc_bound_cache_[proofKey] = bmap;
+		}
 		static bool dbg = getenv("WEI_DBG_ACC") != nullptr;
 		if (dbg) {
 			std::string names; for (auto& x : result) names += x + " ";
@@ -20800,6 +21685,67 @@ NativeGen::Leaf NativeGen::leafOf(Expr& e) {
 }
 
 /* 区间证明。idx_ub_ 给出迭代开始时 i ∈ [0,ub)；这里保守用 [0,ub]（i 可能已自增） */
+NativeGen::NarrowRng NativeGen::narrowRng(const Expr& e, int depth) {
+	NarrowRng r;
+	if (depth > 12) return r;
+	auto fits = [](wei_i128 lo, wei_i128 hi) {
+		return lo >= wei_i128(INT64_MIN) && hi <= wei_i128(INT64_MAX);
+	};
+	if (auto* il = std::get_if<IntLit>(&e)) {
+		r.lo = r.hi = il->value; r.ok = true; return r;
+	}
+	if (auto* bl = std::get_if<BoolLit>(&e)) {
+		r.lo = r.hi = (bl->value ? 1 : 0); r.ok = true; return r;
+	}
+	if (auto* id = std::get_if<Ident>(&e)) {
+		auto ab = acc_abs_bound_.find(id->name);
+		if (ab != acc_abs_bound_.end()) {
+			r.lo = -ab->second; r.hi = ab->second; r.ok = true; return r;
+		}
+		auto kc = known_const_.find(id->name);
+		if (kc != known_const_.end()) {
+			r.lo = r.hi = kc->second; r.ok = true; return r;
+		}
+		auto ub = idx_ub_.find(id->name);
+		if (ub != idx_ub_.end() && ub->second > 0) {
+			r.lo = 0; r.hi = ub->second; r.ok = true; return r;
+		}
+		return r;
+	}
+	if (auto* u = std::get_if<Unary>(&e)) {
+		if (u->op == "-" && u->operand) {
+			auto a = narrowRng(*u->operand, depth + 1);
+			if (a.ok) { r.lo = -a.hi; r.hi = -a.lo; r.ok = fits(r.lo, r.hi); }
+		}
+		return r;
+	}
+	if (auto* b = std::get_if<Binary>(&e)) {
+		const std::string& op = b->op;
+		if (op == "+" || op == "-" || op == "*") {
+			auto a = narrowRng(*b->lhs, depth + 1);
+			auto c = narrowRng(*b->rhs, depth + 1);
+			if (!a.ok || !c.ok) return r;
+			if (op == "+") { r.lo = a.lo + c.lo; r.hi = a.hi + c.hi; }
+			else if (op == "-") { r.lo = a.lo - c.hi; r.hi = a.hi - c.lo; }
+			else {
+				wei_i128 p[4] = {a.lo * c.lo, a.lo * c.hi, a.hi * c.lo, a.hi * c.hi};
+				r.lo = r.hi = p[0];
+				for (int i = 1; i < 4; i++) {
+					if (p[i] < r.lo) r.lo = p[i];
+					if (p[i] > r.hi) r.hi = p[i];
+				}
+			}
+			r.ok = fits(r.lo, r.hi);
+			return r;
+		}
+		if (op == "==" || op == "!=" || op == "<" || op == "<=" || op == ">" || op == ">="
+		        || op == "&&" || op == "||" || op == "and" || op == "or") {
+			r.lo = 0; r.hi = 1; r.ok = true; return r;
+		}
+	}
+	return r;
+}
+
 NativeGen::Rng NativeGen::rngOf(const Expr& e) {
 	Rng r;
 	if (auto* il = std::get_if<IntLit>(&e)) {
@@ -20825,6 +21771,16 @@ NativeGen::Rng NativeGen::rngOf(const Expr& e) {
 		if (lrit != loop_ranges_.end()) return lrit->second;
 		auto it = idx_ub_.find(id->name);
 		if (it != idx_ub_.end() && it->second > 0) { r.lo = 0; r.hi = it->second; r.bounded = true; r.ok = true; }
+		/* -wide 下 known_const_ 被刻意清空，idx_ub_ 往往登记不到；但
+		   proveAccumNoOverflow 已证明该变量全程 |v| <= bound。区间分析
+		   (ovfProven / try_lea / mustOverflow) 认这个证明，窄循环里的
+		   i*3 才能走 LEA 而不是 imul + jno。用 ±bound 是保守且合法的。 */
+		auto ab = acc_abs_bound_.find(id->name);
+		if (ab != acc_abs_bound_.end() && ab->second <= wei_i128(INT64_MAX)) {
+			r.lo = -ab->second; r.hi = ab->second;
+			r.bounded = true; r.ok = true;
+			return r;
+		}
 		/* 取模归纳变量: 恒在 [0,C)（见 mod_iv_bounds_ 注释） */
 		auto mit = mod_iv_bounds_.find(id->name);
 		if (mit != mod_iv_bounds_.end() && mit->second > 0) {
@@ -21614,12 +22570,20 @@ bool NativeGen::emit_for_rotated(ForStmt& n) {               /* init 已由调�
 			return a.priority < b.priority;
 		});
 
-		/* 组合 wrapper: 只自动调用无参入口, 带参函数仅供显式调用 */
+		/* 组合 wrapper: 只自动调用无参入口, 带参函数仅供显式调用 
+		   只自动调用"入口模块"(main / priority / init / deinit)的无参方法。
+		   普通辅助模块的无参方法(如 F::g)由显式调用者执行；若此处再自动
+		   调用一次就会重复执行(IRB FN-001: do.emit 输出两次)。普通模块若
+		   既未被显式引用又无 priority, 语义检查阶段已报"未被调用需
+		   priority", 不会走到这里。 */
 		FuncDecl mod_wrapper;
 		mod_wrapper.name = "__mod_entry";
 		mod_wrapper.ret_type = "int";
 		for (auto& me : mod_entries) {
 			if (!me.fn->params.empty()) continue;   /* 带参的不自动执行 */
+			ModuleDecl* md = me.mod;
+			bool entryModule = md->has_main || md->has_priority || md->has_init || md->has_deinit;
+			if (!entryModule) continue;             /* 非入口模块: 不自动调用 */
 			Call c;
 			c.callee = me.mod->name + "::" + me.fn->name;
 			c.line = me.fn->line;
@@ -21832,7 +22796,13 @@ bool NativeGen::emit_for_rotated(ForStmt& n) {               /* init 已由调�
 			c_.u8(0);
 			c_.u8(0);
 			c_.u8(0);
-			global_data_off_ = target_->importSize() + 24;
+			/* 第 4 个格式槽：scanf 的 "%lld"（Linux）与 128 位打印（Win64）。 */
+			const char* lfmt = "%lld";
+			for (int i = 0; i < 5; i++) c_.u8(static_cast<uint8_t>(lfmt[i]));
+			c_.u8(0);
+			c_.u8(0);
+			c_.u8(0);
+			global_data_off_ = target_->importSize() + 32;
 			for (uint32_t i = 0; i < global_slots_; i++) {
 				auto it = global_inits_.find(i);
 				c_.u64(it != global_inits_.end() ? it->second : 0);
@@ -21963,23 +22933,139 @@ bool NativeGen::emit_for_rotated(ForStmt& n) {               /* init 已由调�
 		return (v + a - 1) & ~(a - 1);
 	}
 
+	struct PeImportDef {
+		const char* dll;
+		const char* name;
+	};
+
+	/* IAT 槽位必须按 DLL 分组连续排列：先 msvcrt，再 kernel32。 */
+	static const PeImportDef kPeImports[] = {
+		{"msvcrt.dll", "printf"},
+		{"msvcrt.dll", "scanf"},
+		{"msvcrt.dll", "_getch"},
+		{"msvcrt.dll", "fopen"},
+		{"msvcrt.dll", "fread"},
+		{"msvcrt.dll", "fwrite"},
+		{"msvcrt.dll", "fclose"},
+		{"msvcrt.dll", "fseek"},
+		{"msvcrt.dll", "ftell"},
+		{"msvcrt.dll", "fflush"},
+		{"msvcrt.dll", "strncpy"},
+		{"msvcrt.dll", "strlen"},
+		{"msvcrt.dll", "sprintf"},
+		{"msvcrt.dll", "strcmp"},
+		{"msvcrt.dll", "malloc"},
+		{"msvcrt.dll", "free"},
+		{"kernel32.dll", "GetStdHandle"},
+		{"kernel32.dll", "ReadFile"},
+		{"kernel32.dll", "ExitProcess"},
+		{"kernel32.dll", "VirtualAlloc"},
+		{"kernel32.dll", "VirtualProtect"},
+		{"kernel32.dll", "SetConsoleOutputCP"},
+		{"kernel32.dll", "SetConsoleCP"},
+		{"kernel32.dll", "GetCommandLineA"},
+		{"kernel32.dll", "GetFileAttributesA"},
+		{"kernel32.dll", "GetFileAttributesExA"},
+		{"kernel32.dll", "CreateDirectoryA"},
+		{"kernel32.dll", "RemoveDirectoryA"},
+		{"kernel32.dll", "DeleteFileA"},
+		{"kernel32.dll", "MoveFileExA"},
+		{"kernel32.dll", "FindFirstFileA"},
+		{"kernel32.dll", "FindNextFileA"},
+		{"kernel32.dll", "FindClose"},
+		{"kernel32.dll", "GetCurrentDirectoryA"},
+		{"kernel32.dll", "SetCurrentDirectoryA"},
+	};
+
+	static inline const char* libcSymbolName(Libc fn) {
+		switch (fn) {
+			case Libc::Printf: return "printf";
+			case Libc::Scanf: return "scanf";
+			case Libc::Getch: return "_getch";
+			case Libc::Exit: return "ExitProcess";
+			case Libc::Fopen: return "fopen";
+			case Libc::Fread: return "fread";
+			case Libc::Fwrite: return "fwrite";
+			case Libc::Fclose: return "fclose";
+			case Libc::Fseek: return "fseek";
+			case Libc::Ftell: return "ftell";
+			case Libc::Fflush: return "fflush";
+			case Libc::Strncpy: return "strncpy";
+			case Libc::Strlen: return "strlen";
+			case Libc::Sprintf: return "sprintf";
+			case Libc::Strcmp: return "strcmp";
+			case Libc::Malloc: return "malloc";
+			case Libc::Free: return "free";
+			case Libc::Stat: return "stat";
+			case Libc::Access: return "access";
+			case Libc::Mkdir: return "mkdir";
+			case Libc::Rmdir: return "rmdir";
+			case Libc::Unlink: return "unlink";
+			case Libc::Rename: return "rename";
+			case Libc::Opendir: return "opendir";
+			case Libc::Readdir: return "readdir";
+			case Libc::Closedir: return "closedir";
+			case Libc::Getcwd: return "getcwd";
+			case Libc::Chdir: return "chdir";
+			case Libc::GetFileAttributesA: return "GetFileAttributesA";
+			case Libc::GetFileAttributesExA: return "GetFileAttributesExA";
+			case Libc::CreateDirectoryA: return "CreateDirectoryA";
+			case Libc::RemoveDirectoryA: return "RemoveDirectoryA";
+			case Libc::DeleteFileA: return "DeleteFileA";
+			case Libc::MoveFileExA: return "MoveFileExA";
+			case Libc::FindFirstFileA: return "FindFirstFileA";
+			case Libc::FindNextFileA: return "FindNextFileA";
+			case Libc::FindClose: return "FindClose";
+			case Libc::GetCurrentDirectoryA: return "GetCurrentDirectoryA";
+			case Libc::SetCurrentDirectoryA: return "SetCurrentDirectoryA";
+			case Libc::GetStdHandle: return "GetStdHandle";
+			case Libc::ReadFile: return "ReadFile";
+			case Libc::VirtualAlloc: return "VirtualAlloc";
+			case Libc::VirtualProtect: return "VirtualProtect";
+			case Libc::SetConsoleOutputCP: return "SetConsoleOutputCP";
+			case Libc::SetConsoleCP: return "SetConsoleCP";
+			case Libc::GetCommandLineA: return "GetCommandLineA";
+		}
+		return "";
+	}
+
 	struct Win64Target : Target {
+		static size_t peIatOffset(Libc fn) {
+			const char* name = libcSymbolName(fn);
+			for (size_t i = 0; i < sizeof(kPeImports) / sizeof(kPeImports[0]); i++) {
+				if (std::strcmp(kPeImports[i].name, name) == 0) return i * 8;
+			}
+			return 0;
+		}
+		int libcIndex(Libc fn) const override {
+			return static_cast<int>(peIatOffset(fn) / 8);
+		}
+		int argReg(int i) const override {
+			static const int regs[4] = { 1, 2, 8, 9 };   /* rcx, rdx, r8, r9 */
+			return (i >= 0 && i < 4) ? regs[i] : 0;
+		}
+		void emitLibcCall(NativeGen& g, Libc fn) override {
+			size_t at = g.c_.call_rip();
+			g.pe_iat_patches_.push_back({at, libcIndex(fn)});
+		}
 		const char* id() const override {
 			return "win64";
 		}
 		size_t importSize() const override {
-			return 104;  /* 13 个 IAT 槽: printf/fopen/fread/fwrite/fclose/GetStdHandle/ReadFile/ExitProcess/VirtualAlloc/VirtualProtect/SetConsoleOutputCP/SetConsoleCP/GetCommandLineA */
+			return (sizeof(kPeImports) / sizeof(kPeImports[0])) * 8;
 		}
 		size_t fmtOffset(int kind) const override {
-			/* 13 个 IAT 槽之后才是格式串：%lld / %s / %g 各占 8 字节。 */
-			return (kind == 3) ? 120 : (kind == 0) ? 104 : 112;
+			size_t base = importSize();
+			if (kind == 3) return base + 16;
+			if (kind == 4) return base + 24;   /* scanf 的 "%lld" */
+			return (kind == 0) ? base : base + 8;
 		}
 		void emitDataPrologue(NativeGen& g) override {
-			for (int i = 0; i < 13; i++) g.c_.u64(0);
-			g.printf_iat_off_ = 0;
-			g.gsh_iat_off_ = 40;
-			g.rf_iat_off_ = 48;
-			g.exit_iat_off_ = 56;
+			for (size_t i = 0; i < sizeof(kPeImports) / sizeof(kPeImports[0]); i++) g.c_.u64(0);
+			g.printf_iat_off_ = peIatOffset(Libc::Printf);
+			g.gsh_iat_off_ = peIatOffset(Libc::GetStdHandle);
+			g.rf_iat_off_ = peIatOffset(Libc::ReadFile);
+			g.exit_iat_off_ = peIatOffset(Libc::Exit);
 		}
 		void emitOutput(NativeGen& g, Output& n) override {
 			if (n.values.empty()) return;
@@ -21998,6 +23084,21 @@ bool NativeGen::emit_for_rotated(ForStmt& n) {               /* init 已由调�
 				} else {
 					g.gen_expr(*v);
 					if (g.exprIsI32(*v)) g.c_.movsxd_rax_eax();  /* i32 -> 64 位符号扩展 */
+					/* ── -wide: 整数统一交给 128 位打印桩 ──
+					   桩内先判 hi 是否等于 lo 的符号扩展：窄值走 printf %lld，
+					   真宽值走 128 位十进制转换。此前 Win64 输出漏了这一步，
+					   导致 2^63 只打印低 64 位（静默错值）。ELF 目标早已有
+					   同样的判断，这里补齐 Windows 通路。 */
+					if (g.wideOn()) {
+						g.c_.mov64r_rm64(7, 0);              /* rdi = lo */
+						g.c_.mov64r_rm64(6, 11);             /* rsi = hi */
+						g.c_.save_rsp_r15();
+						g.c_.align_rsp16();
+						g.c_.sub_rsp(32);
+						g.emit_call_off(g.rt_print_i128_off_);
+						g.c_.restore_rsp_r15();
+						continue;                            /* 跳过下面的 printf */
+					}
 					g.c_.mov64r_rm64(2, 0);
 				}
 				if (auto* pg = std::get_if<ModulePathGet>(v.get())) {
@@ -22029,12 +23130,12 @@ bool NativeGen::emit_for_rotated(ForStmt& n) {               /* init 已由调�
 					size_t call_pos = g.c_.pos();
 					g.c_.call_rip();
 					g.c_.restore_rsp_r15();
-					g.pe_iat_patches_.push_back({call_pos + 2, 0});
+					g.pe_iat_patches_.push_back({call_pos + 2, libcIndex(Libc::Printf)});
 					g.pe_fmt_patches_.push_back({fmt_pos + 3, is_dbl ? 3 : (is_str ? 2 : 0)});
 				}
 			}
 		}
-		void emitInput(NativeGen& g, Input& n) override {
+		void emitInputLegacy(NativeGen& g, Input& n) {
 			g.known_const_.erase(n.var_name);
 			{
 				g.c_.sub_rsp(0x80);
@@ -22047,7 +23148,7 @@ bool NativeGen::emit_for_rotated(ForStmt& n) {               /* init 已由调�
 				size_t c1 = g.c_.pos();
 				g.c_.call_rip();
 				g.c_.restore_rsp_r15();
-				g.pe_iat_patches_.push_back({c1 + 2, 2});
+				g.pe_iat_patches_.push_back({c1 + 2, libcIndex(Libc::GetStdHandle)});
 				g.c_.u8(0x48);
 				g.c_.u8(0x89);
 				g.c_.u8(0xC1);
@@ -22088,7 +23189,7 @@ bool NativeGen::emit_for_rotated(ForStmt& n) {               /* init 已由调�
 				size_t c2 = g.c_.pos();
 				g.c_.call_rip();
 				g.c_.restore_rsp_r15();
-				g.pe_iat_patches_.push_back({c2 + 2, 3});
+				g.pe_iat_patches_.push_back({c2 + 2, libcIndex(Libc::ReadFile)});
 				g.c_.u8(0x85);
 				g.c_.u8(0xC0);
 				int jfail = g.emit_jcc(0x4);
@@ -22202,6 +23303,77 @@ bool NativeGen::emit_for_rotated(ForStmt& n) {               /* init 已由调�
 				g.emit_global_store(vi.slot, 0);
 			}
 		}
+
+		/* do.recv::x —— CRT scanf 缓冲输入：
+		   支持一次粘贴全部数据、一行多个整数、空白/换行/制表符混合、负数；
+		   EOF 或非法输入写 0，不会在输入结束后自旋等待。 */
+		void emitInput(NativeGen& g, Input& n) override {
+			g.known_const_.erase(n.var_name);
+			auto& vi = g.resolve_var(n.var_name);
+			auto emit_dst = [&](bool store) {
+				if (vi.is_local) {
+					int32_t d = -8 * static_cast<int>(vi.slot + 1);
+					if (store) {
+						if (d >= -128 && d <= 127) g.c_.mov_memd8_64r(5, d, 0);
+						else g.c_.mov_memd32_64r(5, d, 0);
+					} else {
+						g.c_.u8(0x48); g.c_.u8(0x8D);
+						if (d >= -128 && d <= 127) { g.c_.u8(0x55); g.c_.u8(static_cast<int8_t>(d)); }
+						else { g.c_.u8(0x95); g.c_.u32(static_cast<uint32_t>(d)); }
+					}
+				} else {
+					if (store) g.emit_global_store(vi.slot, 0);
+					else g.emit_global_addr(2, vi.slot);   /* rdx = &var */
+				}
+			};
+			g.c_.save_rsp_r15();
+			g.c_.align_rsp16();
+			g.c_.sub_rsp(32);
+			size_t fmt_pos = g.c_.pos();
+			g.c_.lea64r_rip(1);                  /* rcx = "%lld" */
+			g.c_.u32(0);
+			g.pe_fmt_patches_.push_back({fmt_pos + 3, 4});
+			emit_dst(false);
+			g.c_.xor_rm64_r64(0, 0);             /* al = 0 (变参调用) */
+			size_t call_pos = g.c_.pos();
+			g.c_.call_rip();
+			g.pe_iat_patches_.push_back({call_pos + 2, libcIndex(Libc::Scanf)});
+			g.c_.u8(0x83); g.c_.u8(0xF8); g.c_.u8(1);  /* cmp eax,1 */
+			int ok = g.emit_jcc(0x4);                  /* je ok */
+			g.c_.xor_rm64_r64(0, 0);                   /* EOF -> 0 */
+			emit_dst(true);
+			g.patch(ok);
+			g.c_.restore_rsp_r15();
+		}
+
+		/* do.pause; / do.pause::"提示语"; —— 类似 cmd pause */
+		void emitPause(NativeGen& g, Pause& n) override {
+			const char* def_prompt = "\xE6\x8C\x89\xE4\xBB\xBB\xE6\x84\x8F\xE9\x94\xAE\xE7\xBB\xA7\xE7\xBB\xAD\xC2\xB7\xC2\xB7\xC2\xB7"; // 按任意键继续···
+			std::string prompt = n.has_prompt ? n.prompt : std::string(def_prompt);
+			auto printf2 = [&](const std::string& fmt, const std::string& arg) {
+				g.c_.save_rsp_r15();
+				g.c_.align_rsp16();
+				g.c_.sub_rsp(32);
+				g.emitStrConstPtr(1, fmt);
+				g.emitStrConstPtr(2, arg);
+				g.c_.xor_rm64_r64(0, 0);
+				size_t p = g.c_.pos();
+				g.c_.call_rip();
+				g.pe_iat_patches_.push_back({p + 2, libcIndex(Libc::Printf)});
+				g.c_.restore_rsp_r15();
+			};
+			printf2("%s", prompt);
+			/* _getch() 直接读一次按键，不回显，且不依赖 stdin 是否被重定向 */
+			g.c_.save_rsp_r15();
+			g.c_.align_rsp16();
+			g.c_.sub_rsp(32);
+			size_t p = g.c_.pos();
+			g.c_.call_rip();
+			g.pe_iat_patches_.push_back({p + 2, libcIndex(Libc::Getch)});
+			g.c_.restore_rsp_r15();
+			printf2("%s", "\n");
+		}
+
 		void emitEntryStub(NativeGen& g) override {
 			/* Win64 进程入口 RSP ≡ 8 (mod 16)。
 			   push rbp 后为 0，sub 0x30 后仍为 0：
@@ -22233,17 +23405,17 @@ bool NativeGen::emit_for_rotated(ForStmt& n) {               /* init 已由调�
 			g.c_.u8(0x24);
 			g.c_.u8(0x18);
 			size_t vp_call = g.c_.call_rip();
-			g.pe_iat_patches_.push_back({vp_call, 9});
+			g.pe_iat_patches_.push_back({vp_call, libcIndex(Libc::VirtualProtect)});
 
 			/* 控制台切到 UTF-8，保证中文源码生成的程序能正确输出/输入中文 */
 			g.c_.u8(0xB9);                      /* mov ecx, 65001 */
 			g.c_.u32(65001);
 			size_t cp_out = g.c_.call_rip();
-			g.pe_iat_patches_.push_back({cp_out, 10});
+			g.pe_iat_patches_.push_back({cp_out, libcIndex(Libc::SetConsoleOutputCP)});
 			g.c_.u8(0xB9);                      /* mov ecx, 65001 */
 			g.c_.u32(65001);
 			size_t cp_in = g.c_.call_rip();
-			g.pe_iat_patches_.push_back({cp_in, 11});
+			g.pe_iat_patches_.push_back({cp_in, libcIndex(Libc::SetConsoleCP)});
 
 			/* heap_ptr/heap_end/stack_canary 初值 */
 			g.emit_heap_and_canary_init();
@@ -22264,7 +23436,7 @@ bool NativeGen::emit_for_rotated(ForStmt& n) {               /* init 已由调�
 			g.c_.u8(0x20);                          /* mov ecx, [rsp+0x20] */
 			size_t exit_call_pos = g.c_.pos();
 			g.c_.call_rip();
-			g.pe_iat_patches_.push_back({exit_call_pos + 2, 1});
+			g.pe_iat_patches_.push_back({exit_call_pos + 2, libcIndex(Libc::Exit)});
 			g.c_.u8(0xCC);
 			g.entry_main_call_pos_ = main_call_pos;
 			g.entry_exit_call_pos_ = 0;
@@ -22276,17 +23448,82 @@ bool NativeGen::emit_for_rotated(ForStmt& n) {               /* init 已由调�
 		   调用方根本不会走到这个桩。完整十进制合并在 Linux64 后端已实现。 */
 		void emitPrintI128(NativeGen& g, size_t& off) override {
 			off = g.c_.pos();
-			g.c_.align_rsp16();
-			g.c_.sub_rsp(0x30);
-			g.c_.mov64r_rm64(8, 1);             /* r8 = hi  (第三参数) */
-			g.c_.mov64r_rm64(2, 0);             /* rdx = lo (第二参数) */
-			g.c_.lea64r_rip(1);                 /* rcx = "%lld %llu" */
-			size_t fp = g.c_.pos();
+			/* 入口: rdi=lo, rsi=hi（由 emitOutput 设置）。
+			   栈: 调用者 align16 + sub32 + call → 入口 rsp≡8 (mod 16)。
+			   6 次 push(48B) + sub 0x88(136B) → 调 printf 前 rsp≡0，符合 Win64 ABI。 */
+			g.c_.push_r(5);                  /* rbp */
+			g.c_.push_r(3);                  /* rbx */
+			g.c_.push_r(12);
+			g.c_.push_r(13);
+			g.c_.push_r(14);
+			g.c_.push_r(15);
+			g.c_.sub_rsp(0x88);
+			g.c_.mov64r_rm64(12, 7);         /* r12 = lo */
+			g.c_.mov64r_rm64(13, 6);         /* r13 = hi */
+
+			/* 窄值: hi == sign_extend(lo) → printf("%lld", lo) */
+			g.c_.mov64r_rm64(0, 12);
+			g.emit_sar_imm8(0, 63);
+			g.c_.u8(0x49); g.c_.u8(0x39); g.c_.u8(0xC5);   /* cmp r13, rax */
+			int jWide = g.emit_jcc(0x5);     /* jne → 真宽 */
+			g.c_.lea64r_rip(1);
+			size_t fp1 = g.c_.pos();
 			g.c_.u32(0);
-			g.pe_fmt_patches_.push_back({fp, 4});
-			size_t cp = g.c_.call_rip();
-			g.pe_iat_patches_.push_back({cp, 0});
-			g.c_.add_rsp(0x30);
+			g.pe_fmt_patches_.push_back({fp1, 0});         /* "%lld" */
+			g.c_.mov64r_rm64(2, 12);         /* rdx = lo */
+			g.c_.xor_rm64_r64(0, 0);         /* varargs: al = 0 */
+			size_t cp1 = g.c_.call_rip();
+			g.pe_iat_patches_.push_back({cp1, libcIndex(Libc::Printf)});
+			int jDone = g.emit_jmp();
+
+			/* 真宽: 128 位 → 十进制字符串。
+			   两步除法: hi/10 得 q_hi 与余 r(<10)，再 (r:lo)/10 得 q_lo 与 digit；
+			   digit 从缓冲区末端反向填入 rsp+0x70，最后 printf("%s") 一次输出。 */
+			g.patch(jWide);
+			g.c_.u8(0x4D); g.c_.u8(0x31); g.c_.u8(0xF6);   /* xor r14, r14  (负号标志) */
+			g.c_.u8(0x49); g.c_.u8(0x85); g.c_.u8(0xED);   /* test r13, r13 */
+			int jPos = g.emit_jcc(0x9);      /* jns */
+			g.c_.u8(0x49); g.c_.u8(0xBE); g.c_.u32(1);     /* mov r14, 1 */
+			g.c_.u8(0x49); g.c_.u8(0xF7); g.c_.u8(0xD5);   /* not r13 */
+			g.c_.u8(0x49); g.c_.u8(0xF7); g.c_.u8(0xDC);   /* neg r12 */
+			g.c_.u8(0x49); g.c_.u8(0x83); g.c_.u8(0xD5); g.c_.u8(0); /* adc r13,0 */
+			g.patch(jPos);
+			g.c_.u8(0x48); g.c_.u8(0x8D); g.c_.u8(0x9C); g.c_.u8(0x24);
+			g.c_.u32(0x70);                              /* lea rbx,[rsp+0x70] */
+			size_t loopTop = g.c_.pos();
+			g.c_.mov64r_rm64(0, 13);         /* rax = hi */
+			g.c_.xor_rm64_r64(2, 2);         /* rdx = 0 */
+			g.c_.mov64r_imm64(10, 10);
+			g.c_.div_rm64(10);               /* rax=q_hi, rdx=rem */
+			g.c_.mov64r_rm64(13, 0);
+			g.c_.mov64r_rm64(0, 12);         /* rax = lo */
+			g.c_.div_rm64(10);               /* rax=q_lo, rdx=digit */
+			g.c_.mov64r_rm64(12, 0);
+			g.c_.u8(0x48); g.c_.u8(0x83); g.c_.u8(0xC2); g.c_.u8(0x30); /* add rdx,'0' */
+			g.c_.u8(0x48); g.c_.u8(0xFF); g.c_.u8(0xCB); /* dec rbx */
+			g.c_.u8(0x88); g.c_.u8(0x13);                 /* mov [rbx], dl */
+			g.c_.mov64r_rm64(0, 12);
+			g.c_.u8(0x4C); g.c_.u8(0x09); g.c_.u8(0xE8); /* or rax, r13 */
+			g.c_.u8(0x0F); g.c_.u8(0x85);                 /* jnz rel32 */
+			int32_t back = static_cast<int32_t>(loopTop - (g.c_.pos() + 4));
+			g.c_.u32(static_cast<uint32_t>(back));
+			g.c_.u8(0x49); g.c_.u8(0x85); g.c_.u8(0xF6);   /* test r14, r14 */
+			int jNoSign = g.emit_jcc(0x4);   /* jz */
+			g.c_.u8(0x48); g.c_.u8(0xFF); g.c_.u8(0xCB);   /* dec rbx */
+			g.c_.u8(0xC6); g.c_.u8(0x03); g.c_.u8(0x2D);   /* mov byte [rbx],'-' */
+			g.patch(jNoSign);
+			g.c_.lea64r_rip(1);
+			size_t fp2 = g.c_.pos();
+			g.c_.u32(0);
+			g.pe_fmt_patches_.push_back({fp2, 2});         /* "%s" */
+			g.c_.mov64r_rm64(2, 3);          /* rdx = rbx */
+			g.c_.xor_rm64_r64(0, 0);
+			size_t cp2 = g.c_.call_rip();
+			g.pe_iat_patches_.push_back({cp2, libcIndex(Libc::Printf)});
+			g.patch(jDone);
+			g.c_.add_rsp(0x88);
+			g.c_.pop_r(15); g.c_.pop_r(14); g.c_.pop_r(13);
+			g.c_.pop_r(12); g.c_.pop_r(3); g.c_.pop_r(5);
 			g.c_.ret();
 		}
 		void emitContractFail(NativeGen& g, size_t& off) override {
@@ -22301,11 +23538,11 @@ bool NativeGen::emit_for_rotated(ForStmt& n) {               /* init 已由调�
 			g.c_.u8(0x31);                      /* xor eax, eax (varargs) */
 			g.c_.u8(0xC0);
 			size_t call_pos = g.c_.call_rip();
-			g.pe_iat_patches_.push_back({call_pos, 0});
+			g.pe_iat_patches_.push_back({call_pos, libcIndex(Libc::Printf)});
 			g.c_.u8(0xB9);                      /* mov ecx, 1 */
 			g.c_.u32(1);
 			size_t exit_pos = g.c_.call_rip();
-			g.pe_iat_patches_.push_back({exit_pos, 1});
+			g.pe_iat_patches_.push_back({exit_pos, libcIndex(Libc::Exit)});
 			g.c_.u8(0xCC);
 		}
 		void emitPanicStub(NativeGen& g, const std::string& msg, size_t& off) override {
@@ -22323,11 +23560,11 @@ bool NativeGen::emit_for_rotated(ForStmt& n) {               /* init 已由调�
 			g.c_.u8(0x31);                      /* xor eax, eax (varargs) */
 			g.c_.u8(0xC0);
 			size_t call_pos = g.c_.call_rip();
-			g.pe_iat_patches_.push_back({call_pos, 0});
+			g.pe_iat_patches_.push_back({call_pos, libcIndex(Libc::Printf)});
 			g.c_.u8(0xB9);                      /* mov ecx, 1 */
 			g.c_.u32(1);
 			size_t exit_pos = g.c_.call_rip();
-			g.pe_iat_patches_.push_back({exit_pos, 1});
+			g.pe_iat_patches_.push_back({exit_pos, libcIndex(Libc::Exit)});
 			g.c_.u8(0xCC);
 		}
 		void emitLeakReport(NativeGen& g) override {
@@ -22349,7 +23586,7 @@ bool NativeGen::emit_for_rotated(ForStmt& n) {               /* init 已由调�
 			g.c_.u8(0x31);                           /* xor eax, eax */
 			g.c_.u8(0xC0);
 			size_t cp = g.c_.call_rip();
-			g.pe_iat_patches_.push_back({cp, 0});
+			g.pe_iat_patches_.push_back({cp, libcIndex(Libc::Printf)});
 			g.patch(clean);
 			g.c_.restore_rsp_r15();
 			g.c_.ret();
@@ -22383,7 +23620,7 @@ bool NativeGen::emit_for_rotated(ForStmt& n) {               /* init 已由调�
 			g.c_.mov64r_imm64(9, 0x04);         /* r9 = PAGE_READWRITE */
 			g.c_.sub_rsp(0x20);                 /* shadow space */
 			size_t call_pos = g.c_.call_rip();
-			g.pe_iat_patches_.push_back({call_pos, 8});
+			g.pe_iat_patches_.push_back({call_pos, libcIndex(Libc::VirtualAlloc)});
 			g.c_.add_rsp(0x20);
 			g.c_.test_rm64_r64(0, 0);
 			int good = g.emit_jcc(0x5);         /* jnz 成功 */
@@ -22416,22 +23653,12 @@ bool NativeGen::emit_for_rotated(ForStmt& n) {               /* init 已由调�
 		}
 		void applyPatches(NativeGen& g) override {
 			for (auto& p : g.pe_iat_patches_) {
-				size_t off = 0;
-				if (p.kind == 0) off = g.printf_iat_off_;
-				else if (p.kind == 1) off = g.exit_iat_off_;
-				else if (p.kind == 2) off = g.gsh_iat_off_;
-				else if (p.kind == 3) off = g.rf_iat_off_;
-				else if (p.kind >= 4 && p.kind <= 7) off = 8 + static_cast<size_t>(p.kind - 4) * 8;
-				else if (p.kind == 8) off = 64;   /* VirtualAlloc */
-				else if (p.kind == 9) off = 72;   /* VirtualProtect */
-				else if (p.kind == 10) off = 80;  /* SetConsoleOutputCP */
-				else if (p.kind == 11) off = 88;  /* SetConsoleCP */
-				else if (p.kind == 12) off = 96;  /* GetCommandLineA */
+				size_t off = static_cast<size_t>(p.kind) * 8;
 				int32_t rip_disp = static_cast<int32_t>(g.pe_data_rel_ + off - (p.pos + 4));
 				g.c_.patch_u32(p.pos, static_cast<uint32_t>(rip_disp));
 			}
 			for (auto& p : g.pe_fmt_patches_) {
-				size_t off = (p.kind == 3) ? 120 : (p.kind == 0) ? 104 : 112;
+				size_t off = fmtOffset(p.kind);
 				int32_t rip_disp = static_cast<int32_t>(g.pe_data_rel_ + off - (p.pos + 4));
 				g.c_.patch_u32(p.pos, static_cast<uint32_t>(rip_disp));
 			}
@@ -22455,28 +23682,24 @@ bool NativeGen::emit_for_rotated(ForStmt& n) {               /* init 已由调�
 
 			const char* dll_name = "msvcrt.dll";
 			const char* dll_k32 = "kernel32.dll";
-			const char* fns_m[5] = {"printf", "fopen", "fread", "fwrite", "fclose"};
-			const char* fns_k[8] = {"GetStdHandle", "ReadFile", "ExitProcess", "VirtualAlloc",
-			                        "VirtualProtect", "SetConsoleOutputCP", "SetConsoleCP",
-			                        "GetCommandLineA"
-			                       };
+			const uint32_t kImportCount = (uint32_t)(sizeof(kPeImports) / sizeof(kPeImports[0]));
+			uint32_t m_count = 0, k_count = 0;
+			for (uint32_t i = 0; i < kImportCount; i++) {
+				if (std::strcmp(kPeImports[i].dll, dll_name) == 0) m_count++;
+				else k_count++;
+			}
 			uint32_t dll_name_len = (uint32_t)strlen(dll_name) + 1;
 			uint32_t dll_k32_len = (uint32_t)strlen(dll_k32) + 1;
 
 			uint32_t import_start = align_up(data_size, 8);
 			uint32_t import_dir_off = import_start;
 			uint32_t ilt_msvcrt_off = import_dir_off + sizeof(IMAGE_IMPORT_DESCRIPTOR) * 3;
-			uint32_t ilt_k32_off = ilt_msvcrt_off + 8 * 6;
-			uint32_t hint_m[5] = {};
-			uint32_t hint_k[8] = {};
-			uint32_t names_at = ilt_k32_off + 8 * 9;
-			for (int i = 0; i < 5; i++) {
-				hint_m[i] = names_at;
-				names_at += 2 + (uint32_t)strlen(fns_m[i]) + 1;
-			}
-			for (int i = 0; i < 8; i++) {
-				hint_k[i] = names_at;
-				names_at += 2 + (uint32_t)strlen(fns_k[i]) + 1;
+			uint32_t ilt_k32_off = ilt_msvcrt_off + 8 * (m_count + 1);
+			std::vector<uint32_t> hint_off(kImportCount);
+			uint32_t names_at = ilt_k32_off + 8 * (k_count + 1);
+			for (uint32_t i = 0; i < kImportCount; i++) {
+				hint_off[i] = names_at;
+				names_at += 2 + (uint32_t)strlen(kPeImports[i].name) + 1;
 			}
 			uint32_t dll_name_off = names_at;
 			uint32_t dll_k32_off = dll_name_off + dll_name_len;
@@ -22497,8 +23720,7 @@ bool NativeGen::emit_for_rotated(ForStmt& n) {               /* init 已由调�
 			memcpy(idata.data(), native.data() + code_size, data_size);
 
 			uint64_t* iat = (uint64_t*)idata.data();
-			for (int i = 0; i < 5; i++) iat[i] = idata_base + hint_m[i];
-			for (int i = 0; i < 8; i++) iat[5 + i] = idata_base + hint_k[i];
+			for (uint32_t i = 0; i < kImportCount; i++) iat[i] = idata_base + hint_off[i];
 
 			IMAGE_IMPORT_DESCRIPTOR* imp_dir = (IMAGE_IMPORT_DESCRIPTOR*)(idata.data() + import_dir_off);
 			imp_dir[0].OriginalFirstThunk = idata_base + ilt_msvcrt_off;
@@ -22506,27 +23728,27 @@ bool NativeGen::emit_for_rotated(ForStmt& n) {               /* init 已由调�
 			imp_dir[0].FirstThunk = idata_base;
 			imp_dir[1].OriginalFirstThunk = idata_base + ilt_k32_off;
 			imp_dir[1].Name = idata_base + dll_k32_off;
-			imp_dir[1].FirstThunk = idata_base + 40;
+			imp_dir[1].FirstThunk = idata_base + 8 * m_count;
 			memset(&imp_dir[2], 0, sizeof(IMAGE_IMPORT_DESCRIPTOR));
 
 			uint64_t* ilt_m = (uint64_t*)(idata.data() + ilt_msvcrt_off);
-			for (int i = 0; i < 5; i++) ilt_m[i] = idata_base + hint_m[i];
-			ilt_m[5] = 0;
-			uint64_t* ilt_k = (uint64_t*)(idata.data() + ilt_k32_off);
-			for (int i = 0; i < 8; i++) ilt_k[i] = idata_base + hint_k[i];
-			ilt_k[8] = 0;
-
-			for (int i = 0; i < 5; i++) {
-				uint32_t len = (uint32_t)strlen(fns_m[i]) + 1;
-				idata[hint_m[i]] = 0;
-				idata[hint_m[i] + 1] = 0;
-				memcpy(idata.data() + hint_m[i] + 2, fns_m[i], len);
+			uint32_t mi = 0, ki = 0;
+			for (uint32_t i = 0; i < kImportCount; i++) {
+				if (std::strcmp(kPeImports[i].dll, dll_name) == 0) ilt_m[mi++] = idata_base + hint_off[i];
+				else {
+					uint64_t* ilt_k = (uint64_t*)(idata.data() + ilt_k32_off);
+					ilt_k[ki++] = idata_base + hint_off[i];
+				}
 			}
-			for (int i = 0; i < 8; i++) {
-				uint32_t len = (uint32_t)strlen(fns_k[i]) + 1;
-				idata[hint_k[i]] = 0;
-				idata[hint_k[i] + 1] = 0;
-				memcpy(idata.data() + hint_k[i] + 2, fns_k[i], len);
+			ilt_m[mi] = 0;
+			uint64_t* ilt_k = (uint64_t*)(idata.data() + ilt_k32_off);
+			ilt_k[ki] = 0;
+
+			for (uint32_t i = 0; i < kImportCount; i++) {
+				uint32_t len = (uint32_t)strlen(kPeImports[i].name) + 1;
+				idata[hint_off[i]] = 0;
+				idata[hint_off[i] + 1] = 0;
+				memcpy(idata.data() + hint_off[i] + 2, kPeImports[i].name, len);
 			}
 			memcpy(idata.data() + dll_name_off, dll_name, dll_name_len);
 			memcpy(idata.data() + dll_k32_off, dll_k32, dll_k32_len);
@@ -22670,6 +23892,18 @@ bool NativeGen::emit_for_rotated(ForStmt& n) {               /* init 已由调�
 	};
 #pragma pack(pop)
 
+	/* Linux64 的 libc 导入表。每个符号对应一个 PLT 桩与一个 GOT 槽。
+	   顺序即 libcIndex 的返回值，必须与下方 switch 保持一致。 */
+	static const char* kLinuxImports[] = {
+		"printf", "exit", "scanf",
+		"fopen", "fread", "fwrite", "fclose", "fseek", "ftell", "fflush",
+		"strncpy", "strlen", "strcmp", "sprintf",
+		"stat", "access", "mkdir", "rmdir", "unlink", "rename",
+		"opendir", "readdir", "closedir", "getcwd", "chdir",
+		"malloc", "free"
+	};
+	static const size_t kLinuxImportCount = sizeof(kLinuxImports) / sizeof(kLinuxImports[0]);
+
 	struct Linux64Target : Target {
 		std::vector<std::pair<size_t, int>> plt_patches_;
 		std::vector<std::pair<size_t, int>> elf_fmt_patches_;
@@ -22677,29 +23911,59 @@ bool NativeGen::emit_for_rotated(ForStmt& n) {               /* init 已由调�
 		const char* id() const override {
 			return "linux64";
 		}
-		size_t importSize() const override {
-			return 56;
-		}
-		size_t fmtOffset(int kind) const override {
-			switch (kind) {
-				case 0:
-					return 56;
-				case 2:
-					return 64;
-				case 3:
-					return 72;
-				default:
-					return 56;
+		int libcIndex(Libc fn) const override {
+			switch (fn) {
+				case Libc::Printf: return 0;
+				case Libc::Exit: return 1;
+				case Libc::Scanf: return 2;
+				case Libc::Fopen: return 3;
+				case Libc::Fread: return 4;
+				case Libc::Fwrite: return 5;
+				case Libc::Fclose: return 6;
+				case Libc::Fseek: return 7;
+				case Libc::Ftell: return 8;
+				case Libc::Fflush: return 9;
+				case Libc::Strncpy: return 10;
+				case Libc::Strlen: return 11;
+				case Libc::Strcmp: return 12;
+				case Libc::Sprintf: return 13;
+				case Libc::Stat: return 14;
+				case Libc::Access: return 15;
+				case Libc::Mkdir: return 16;
+				case Libc::Rmdir: return 17;
+				case Libc::Unlink: return 18;
+				case Libc::Rename: return 19;
+				case Libc::Opendir: return 20;
+				case Libc::Readdir: return 21;
+				case Libc::Closedir: return 22;
+				case Libc::Getcwd: return 23;
+				case Libc::Chdir: return 24;
+				case Libc::Malloc: return 25;
+				case Libc::Free: return 26;
+				default: return 0;
 			}
 		}
+		int argReg(int i) const override {
+			static const int regs[6] = { 7, 6, 2, 1, 8, 9 };   /* rdi, rsi, rdx, rcx, r8, r9 */
+			return (i >= 0 && i < 6) ? regs[i] : 0;
+		}
+		void emitLibcCall(NativeGen& g, Libc fn) override {
+			size_t at = g.c_.pos();
+			g.c_.u8(0xE8);
+			g.c_.u32(0);
+			plt_patches_.push_back({at + 1, libcIndex(fn)});
+		}
+		size_t importSize() const override {
+			return (3 + kLinuxImportCount) * 8;
+		}
+		size_t fmtOffset(int kind) const override {
+			size_t base = importSize();
+			if (kind == 3) return base + 16;
+			if (kind == 4) return base + 24;   /* scanf 的 "%lld" */
+			return (kind == 0) ? base : base + 8;
+		}
 		void emitDataPrologue(NativeGen& g) override {
-			for (int i = 0; i < 6; i++) g.c_.u64(0);
-			const char* sf = "%lld";
-			for (int i = 0; i < 4; i++) g.c_.u8((uint8_t)sf[i]);
-			g.c_.u8(0);
-			g.c_.u8(0);
-			g.c_.u8(0);
-			g.c_.u8(0);
+			for (size_t i = 0; i < 3 + kLinuxImportCount; i++) g.c_.u64(0);
 		}
 		void emitOutput(NativeGen& g, Output& n) override {
 			if (n.values.empty()) return;
@@ -22715,7 +23979,8 @@ bool NativeGen::emit_for_rotated(ForStmt& n) {               /* init 已由调�
 				elf_fmt_patches_.push_back({fmt_pos + 3, is_dbl ? 3 : (is_str ? 2 : 0)});
 				if (is_dbl) {
 					g.gen_expr_dbl(v);
-					g.c_.mov64r_rm64(6, 0);
+					g.c_.u8(0xB0);                  /* mov al,1: 一个向量寄存器参与变参 */
+					g.c_.u8(0x01);
 				} else {
 					g.gen_expr(*v);
 					/* ── -wide: 整数一律交给 128 位打印桩 ──
@@ -22740,21 +24005,22 @@ bool NativeGen::emit_for_rotated(ForStmt& n) {               /* init 已由调�
 						size_t cp = g.c_.pos();
 						g.c_.u8(0xE8);
 						g.c_.u32(0);
-						plt_patches_.push_back({cp + 1, 0});
+						plt_patches_.push_back({cp + 1, libcIndex(Libc::Printf)});
 						g.patch(jd);
 						g.c_.restore_rsp_r15();
 						continue;
 					}
 					g.c_.mov64r_rm64(6, 0);
+					g.c_.xor_rm64_r64(0, 0);        /* varargs: eax = 0 */
 				}
 				size_t call_pos = g.c_.pos();
 				g.c_.u8(0xE8);
 				g.c_.u32(0);
-				plt_patches_.push_back({call_pos + 1, 0});
+				plt_patches_.push_back({call_pos + 1, libcIndex(Libc::Printf)});
 				g.c_.restore_rsp_r15();
 			}
 		}
-		void emitInput(NativeGen& g, Input& n) override {
+		void emitInputLegacy(NativeGen& g, Input& n) {
 			g.known_const_.erase(n.var_name);
 			g.c_.save_rsp_r15();
 			g.c_.align_rsp16();
@@ -22779,12 +24045,79 @@ bool NativeGen::emit_for_rotated(ForStmt& n) {               /* init 已由调�
 			} else {
 				g.emit_global_addr(6, vi.slot);
 			}
+			g.c_.xor_rm64_r64(0, 0);            /* varargs: eax = 0 */
 			size_t call_pos = g.c_.pos();
 			g.c_.u8(0xE8);
 			g.c_.u32(0);
-			plt_patches_.push_back({call_pos + 1, 2});
+			plt_patches_.push_back({call_pos + 1, libcIndex(Libc::Scanf)});
 			g.c_.restore_rsp_r15();
 		}
+
+		/* 与 Win64 同语义：scanf 缓冲输入 + EOF 写 0 */
+		void emitInput(NativeGen& g, Input& n) override {
+			g.known_const_.erase(n.var_name);
+			auto& vi = g.resolve_var(n.var_name);
+			auto emit_dst = [&](bool store) {
+				if (vi.is_local) {
+					int32_t d = -8 * static_cast<int>(vi.slot + 1);
+					if (store) {
+						if (d >= -128 && d <= 127) g.c_.mov_memd8_64r(5, d, 0);
+						else g.c_.mov_memd32_64r(5, d, 0);
+					} else {
+						if (d >= -128 && d <= 127) { g.c_.u8(0x48); g.c_.u8(0x8D); g.c_.u8(0x75); g.c_.u8(static_cast<int8_t>(d)); }
+						else { g.c_.u8(0x48); g.c_.u8(0x8D); g.c_.u8(0xB5); g.c_.u32(static_cast<uint32_t>(d)); }
+					}
+				} else {
+					if (store) g.emit_global_store(vi.slot, 0);
+					else g.emit_global_addr(6, vi.slot);   /* rsi = &var */
+				}
+			};
+			g.c_.save_rsp_r15();
+			g.c_.align_rsp16();
+			size_t fmt_pos = g.c_.pos();
+			g.c_.lea64r_rip(7);                  /* rdi = "%lld" */
+			g.c_.u32(0);
+			elf_fmt_patches_.push_back({fmt_pos + 3, 4});
+			emit_dst(false);
+			g.c_.xor_rm64_r64(0, 0);             /* al = 0 */
+			size_t call_pos = g.c_.pos();
+			g.c_.u8(0xE8); g.c_.u32(0);
+			plt_patches_.push_back({call_pos + 1, libcIndex(Libc::Scanf)});
+			g.c_.u8(0x83); g.c_.u8(0xF8); g.c_.u8(1);  /* cmp eax,1 */
+			int ok = g.emit_jcc(0x4);
+			g.c_.xor_rm64_r64(0, 0);
+			emit_dst(true);
+			g.patch(ok);
+			g.c_.restore_rsp_r15();
+		}
+
+		void emitPause(NativeGen& g, Pause& n) override {
+			const char* def_prompt = "\xE6\x8C\x89\xE4\xBB\xBB\xE6\x84\x8F\xE9\x94\xAE\xE7\xBB\xA7\xE7\xBB\xAD\xC2\xB7\xC2\xB7\xC2\xB7"; // 按任意键继续···
+			std::string prompt = n.has_prompt ? n.prompt : std::string(def_prompt);
+			auto printf2 = [&](const std::string& fmt, const std::string& arg) {
+				g.c_.save_rsp_r15();
+				g.c_.align_rsp16();
+				g.emitStrConstPtr(7, fmt);   /* rdi */
+				g.emitStrConstPtr(6, arg);   /* rsi */
+				g.c_.xor_rm64_r64(0, 0);
+				size_t p = g.c_.pos();
+				g.c_.u8(0xE8); g.c_.u32(0);
+				plt_patches_.push_back({p + 1, libcIndex(Libc::Printf)});
+				g.c_.restore_rsp_r15();
+			};
+			printf2("%s", prompt);
+			/* read(0, &ch, 1) —— Linux x64 syscall 0，无需新增导入符号 */
+			g.c_.sub_rsp(8);
+			g.c_.xor_rm64_r64(0, 0);
+			g.c_.xor_rm64_r64(7, 7);
+			g.c_.u8(0x48); g.c_.u8(0x89); g.c_.u8(0xE6);  /* mov rsi,rsp */
+			g.c_.xor_rm64_r64(2, 2);
+			g.c_.u8(0x48); g.c_.u8(0xFF); g.c_.u8(0xC2);  /* inc rdx */
+			g.c_.u8(0x0F); g.c_.u8(0x05);                 /* syscall */
+			g.c_.add_rsp(8);
+			printf2("%s", "\n");
+		}
+
 		void emitEntryStub(NativeGen& g) override {
 			g.c_.push_rbp();
 			g.c_.mov_rbp_rsp();
@@ -22822,7 +24155,7 @@ bool NativeGen::emit_for_rotated(ForStmt& n) {               /* init 已由调�
 			size_t exit_call = g.c_.pos();
 			g.c_.u8(0xE8);
 			g.c_.u32(0);
-			plt_patches_.push_back({exit_call + 1, 1});
+			plt_patches_.push_back({exit_call + 1, libcIndex(Libc::Exit)});
 			g.c_.u8(0xCC);
 		}
 		/* 128 位有符号十进制打印。
@@ -23042,32 +24375,46 @@ bool NativeGen::emit_for_rotated(ForStmt& n) {               /* init 已由调�
 				g.c_.patch_u32(p.first, (uint32_t)disp);
 			}
 			for (auto& pos : scanf_fmt_patches_) {
-				int32_t disp = (int32_t)(g.pe_data_rel_ + 48 - (pos + 4));
+				int32_t disp = (int32_t)(g.pe_data_rel_ + fmtOffset(4) - (pos + 4));
 				g.c_.patch_u32(pos, (uint32_t)disp);
 			}
 			/* 入口桩的 mprotect(.text, code_size+PLT, PROT_READ|PROT_EXEC) */
 			if (g.entry_mprotect_addr_pos_) {
 				int32_t addr_disp = -static_cast<int32_t>(g.entry_mprotect_addr_pos_ + 4);
 				g.c_.patch_u32(g.entry_mprotect_addr_pos_, static_cast<uint32_t>(addr_disp));
-				g.c_.patch_u32(g.entry_mprotect_size_pos_, static_cast<uint32_t>(g.data_area() + 64));
+				g.c_.patch_u32(g.entry_mprotect_size_pos_,
+				               static_cast<uint32_t>(g.data_area() + 16 * (kLinuxImportCount + 1)));
 			}
 		}
 		size_t computeDataReloc(NativeGen& g, uint32_t code_size) override {
 			(void)g;
 			uint64_t code_base = 0x401000;
-			uint32_t plt_size = 64;
+			uint32_t plt_size = (uint32_t)(16 * (kLinuxImportCount + 1));
 			uint64_t data_vaddr = align_up((uint32_t)(code_base + code_size + plt_size), 0x1000);
 			return (size_t)(data_vaddr - code_base);
 		}
 		void finalize(NativeGen& g, const std::vector<uint8_t>& native, uint32_t code_size, const std::string& outputExe) override {
 			(void)g;
 			const uint64_t CODE_VADDR = 0x401000;
-			const uint32_t PLT_SIZE = 64;
+			const uint32_t PLT_SIZE = (uint32_t)(16 * (kLinuxImportCount + 1));
+			const uint32_t N = (uint32_t)kLinuxImportCount;
 			uint64_t data_vaddr = align_up((uint32_t)(CODE_VADDR + code_size + PLT_SIZE), 0x1000);
 			uint64_t data_area_size = native.size() - code_size;
 
 			std::vector<uint8_t> data(native.begin() + code_size, native.end());
-			std::string dynstr("\0printf\0exit\0scanf\0libc.so.6\0", 29);
+			/* ── 动态导入字符串表 ─────────────────────────────────────────
+			   第 0 字节保留为 NUL；之后依次是每个 libc 符号名；最后是
+			   DT_NEEDED 依赖的 "libc.so.6"。 */
+			std::string dynstr(1, '\0');
+			std::vector<uint32_t> dynname(N);
+			for (uint32_t i = 0; i < N; i++) {
+				dynname[i] = (uint32_t)dynstr.size();
+				dynstr += kLinuxImports[i];
+				dynstr.push_back('\0');
+			}
+			uint32_t libc_name_off = (uint32_t)dynstr.size();
+			dynstr += "libc.so.6";
+			dynstr.push_back('\0');
 			uint64_t dynstr_off = data.size();
 			data.insert(data.end(), dynstr.begin(), dynstr.end());
 			uint64_t dynstr_vaddr = data_vaddr + dynstr_off;
@@ -23079,11 +24426,9 @@ bool NativeGen::emit_for_rotated(ForStmt& n) {               /* init 已由调�
 				s.st_info = info;
 				return s;
 			};
-			std::vector<Elf64_Sym> syms(4);
+			std::vector<Elf64_Sym> syms(N + 1);
 			syms[0] = sym(0, 0);
-			syms[1] = sym(1, 0x12);
-			syms[2] = sym(8, 0x12);
-			syms[3] = sym(13, 0x12);
+			for (uint32_t i = 0; i < N; i++) syms[i + 1] = sym(dynname[i], 0x12);
 			uint64_t dynsym_off = data.size();
 			for (auto& s : syms) data.insert(data.end(), (uint8_t*)&s, (uint8_t*)&s + sizeof(s));
 			uint64_t dynsym_vaddr = data_vaddr + dynsym_off;
@@ -23096,14 +24441,13 @@ bool NativeGen::emit_for_rotated(ForStmt& n) {               /* init 已由调�
 				return r;
 			};
 			std::vector<Elf64_Rela> relas;
-			relas.push_back(rel(data_vaddr + 24, 1));
-			relas.push_back(rel(data_vaddr + 32, 2));
-			relas.push_back(rel(data_vaddr + 40, 3));
+			for (uint32_t i = 0; i < N; i++)
+				relas.push_back(rel(data_vaddr + 24 + 8 * i, i + 1));
 			uint64_t rela_off = data.size();
 			for (auto& r : relas) data.insert(data.end(), (uint8_t*)&r, (uint8_t*)&r + sizeof(r));
 			uint64_t rela_vaddr = data_vaddr + rela_off;
 
-			uint32_t nbucket = 4, nchain = 4;
+			uint32_t nbucket = N, nchain = N + 1;
 			auto elf_hash = [](const char* n) -> uint32_t {
 				uint32_t h = 0;
 				while (*n) {
@@ -23116,11 +24460,10 @@ bool NativeGen::emit_for_rotated(ForStmt& n) {               /* init 已由调�
 				return h;
 			};
 			std::vector<uint32_t> buckets(nbucket, 0), chains(nchain, 0);
-			const char* snames[4] = { nullptr, "printf", "exit", "scanf" };
-			for (int s = 1; s < 4; s++) {
-				uint32_t b = elf_hash(snames[s]) % nbucket;
+			for (uint32_t s = 1; s <= N; s++) {
+				uint32_t b = elf_hash(kLinuxImports[s - 1]) % nbucket;
 				chains[s] = buckets[b];
-				buckets[b] = (uint32_t)s;
+				buckets[b] = s;
 			}
 			uint64_t hash_off = data.size();
 			data.insert(data.end(), (uint8_t*)&nbucket, (uint8_t*)&nbucket + 4);
@@ -23131,13 +24474,13 @@ bool NativeGen::emit_for_rotated(ForStmt& n) {               /* init 已由调�
 
 			Elf64_Dyn dyn[15];
 			int di = 0;
-			dyn[di++] = { 1, 19 };
+			dyn[di++] = { 1, (uint64_t)libc_name_off };
 			dyn[di++] = { 2, (uint64_t)relas.size() * 24 };
 			dyn[di++] = { 3, data_vaddr };
 			dyn[di++] = { 4, hash_vaddr };
 			dyn[di++] = { 5, dynstr_vaddr };
 			dyn[di++] = { 6, dynsym_vaddr };
-			dyn[di++] = { 10, 29 };
+			dyn[di++] = { 10, (uint64_t)dynstr.size() };
 			dyn[di++] = { 11, 24 };
 			dyn[di++] = { 7, rela_vaddr };
 			dyn[di++] = { 8, (uint64_t)relas.size() * 24 };
@@ -23161,7 +24504,7 @@ bool NativeGen::emit_for_rotated(ForStmt& n) {               /* init 已由调�
 			plt[6] = 0xFF;
 			plt[7] = 0x25;
 			*(uint32_t*)&plt[10] = (uint32_t)(got_vaddr + 16 - (CODE_VADDR + code_size + 12));
-			for (int f = 0; f < 3; f++) {
+			for (uint32_t f = 0; f < N; f++) {
 				uint32_t b = 16 * (f + 1);
 				plt[b + 0] = 0xFF;
 				plt[b + 1] = 0x25;

@@ -1,7 +1,5 @@
 #pragma once
 
-#include <QColor>
-#include <QPoint>
 #include <QWidget>
 
 class QLabel;
@@ -9,8 +7,8 @@ class QMenu;
 class QMouseEvent;
 class QPaintEvent;
 class QPushButton;
-class QResizeEvent;
 
+// VS Code style title bar: flat #3c3c3c, square window buttons, no logo.
 class TitleBar : public QWidget {
     Q_OBJECT
 public:
@@ -33,13 +31,9 @@ protected:
     void paintEvent(QPaintEvent* event) override;
 
 private:
-    QPushButton* makeButton(const QString& objectName, const QString& tooltip);
-    void refreshIcons();
+    QPushButton* makeButton(const QString& glyph, const QString& tooltip);
 
-    QLabel* m_logo = nullptr;
     QLabel* m_title = nullptr;
-    QLabel* m_version = nullptr;
-    QLabel* m_docIcon = nullptr;
     QLabel* m_doc = nullptr;
     QPushButton* m_menuButton = nullptr;
     QPushButton* m_minButton = nullptr;
@@ -47,11 +41,8 @@ private:
     QPushButton* m_closeButton = nullptr;
     QMenu* m_menu = nullptr;
 
-    bool m_dark = false;
+    bool m_dark = true;
     bool m_maximized = false;
     bool m_dragging = false;
     QPoint m_dragOrigin;
-    QColor m_fg;
-    QColor m_muted;
-    QColor m_accent;
 };

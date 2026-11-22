@@ -1,0 +1,2 @@
+create.mod F::g() { do.emit::1; }
+create.mod Main::main() { F::g(); }

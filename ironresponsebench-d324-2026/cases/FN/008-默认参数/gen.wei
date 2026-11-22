@@ -1,0 +1,2 @@
+create.mod F::g(int a, int b).int { return a + b; }
+create.mod Main::main() { do.emit::F::g(5); }

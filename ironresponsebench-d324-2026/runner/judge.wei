@@ -1,0 +1,26 @@
+// IRB 判定核心 — 100% Wei 语言实现
+// 铁律: 每个测试点的 PASS/FAIL 由本模块的 eq 函数判定, 不使用外部脚本判定。
+// 约束说明: Wei 当前无 std::process / std::fs, 故 Runner 的"调度与文件读取"
+//           暂由 bootstrap driver 承担 (见 bootstrap/probe.py 顶部说明)。
+//           判定语义本身完全在 Wei 内完成。
+
+create.mod Judge::eq(int actual, int expected).int {
+    // 相等返回 0 (约定 0 = PASS, 非 0 = FAIL)
+    if (actual == expected) {
+        return 0;
+    }
+    return 1;
+}
+
+create.mod Judge::eqStr(str actual, str expected).int {
+    // 字符串相等判定 (保留接口; 当前用例以整数结果为主)
+    if (actual == expected) {
+        return 0;
+    }
+    return 1;
+}
+
+create.mod Main::main() {
+    do.emit::Judge::eq(7, 7);
+    do.emit::Judge::eq(7, 8);
+}

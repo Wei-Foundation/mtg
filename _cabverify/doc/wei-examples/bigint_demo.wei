@@ -1,0 +1,18 @@
+import bigint;
+
+// 2^200：13 个 16 位 limb，最高 limb(12) = 2^8 = 256
+create.mod Main::main() {
+    create.ptr a = Big::alloc(32);
+    create.ptr b = Big::alloc(32);
+    Big::fromInt(a, 1);
+    create.int i = 0;
+    while (i < 200) {
+        Big::add(a, a, b);
+        Big::copy(b, a);
+        i = i + 1;
+    }
+    do.emit::Big::digits(a);
+    do.emit::Big::limb(a, 12);
+    Big::free(a);
+    Big::free(b);
+}

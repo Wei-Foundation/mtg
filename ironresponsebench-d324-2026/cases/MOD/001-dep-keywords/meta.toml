@@ -1,0 +1,13 @@
+id = "MOD-001X"
+name = "依赖管理特有关键字"
+category = "MOD"
+kind = "run"
+opt_levels = ["off", "on"]
+expected_stdout = "file:expected.stdout"
+expected_exit = 0
+platform = ["elf", "pe"]
+timeout_ms = 5000
+status = "active"
+xfail_reason = ""
+tags = ["dependency", "keywords", "chinese-alias"]
+lang_adapters = ["wei"]

@@ -1,0 +1,10 @@
+create.mod Main::main() {
+    create.int n = 100000000;
+    create.int i = 0;
+    create.int s = 0;
+    while (i < n) {
+        s = s + i * 3 - 7;
+        i = i + 1;
+    }
+    do.emit::s;
+}

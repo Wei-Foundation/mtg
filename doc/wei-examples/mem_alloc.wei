@@ -1,0 +1,214 @@
+import pq;
+
+// 空闲片按起始地址升序存放，且片与片之间不相邻（释放时已合并）
+create.mod Mem::take(ptr.int st, ptr.int ln, ptr.int cntp, int need).int {
+    create.int n = *cntp;
+    create.int i = 0;
+    while (i < n) {
+        create.int L = ln[i];
+        if (L >= need) {
+            create.int base = st[i];
+            if (L == need) {
+                create.int j = i + 1;
+                while (j < n) {
+                    st[j - 1] = st[j];
+                    ln[j - 1] = ln[j];
+                    j = j + 1;
+                }
+                *cntp = n - 1;
+            } else {
+                st[i] = base + need;
+                ln[i] = L - need;
+            }
+            return base;
+        }
+        i = i + 1;
+    }
+    return -1;
+}
+
+create.mod Mem::give(ptr.int st, ptr.int ln, ptr.int cntp, int base, int len) {
+    create.int n = *cntp;
+    create.int k = 0;
+    create.int more = 1;
+    while (more == 1) {
+        if (k >= n) {
+            more = 0;
+        } else {
+            create.int s = st[k];
+            if (s <= base) { k = k + 1; }
+            else { more = 0; }
+        }
+    }
+    create.int left = 0;
+    if (k > 0) {
+        create.int ps = st[k - 1];
+        create.int pl = ln[k - 1];
+        if (ps + pl == base) {
+            ln[k - 1] = pl + len;
+            left = 1;
+        }
+    }
+    create.int right = 0;
+    if (k < n) {
+        create.int ns = st[k];
+        if (ns == base + len) { right = 1; }
+    }
+    if (left == 1) {
+        if (right == 1) {
+            ln[k - 1] = ln[k - 1] + ln[k];
+            create.int j = k + 1;
+            while (j < n) {
+                st[j - 1] = st[j];
+                ln[j - 1] = ln[j];
+                j = j + 1;
+            }
+            *cntp = n - 1;
+        }
+    } else {
+        if (right == 1) {
+            st[k] = base;
+            ln[k] = ln[k] + len;
+        } else {
+            create.int j = n;
+            while (j > k) {
+                st[j] = st[j - 1];
+                ln[j] = ln[j - 1];
+                j = j - 1;
+            }
+            st[k] = base;
+            ln[k] = len;
+            *cntp = n + 1;
+        }
+    }
+}
+
+// 二叉堆是最大堆，键取 -(结束时刻*16384 + 编号 + 1) 即成按结束时刻的小根堆
+create.mod Sched::endOf(int key).int {
+    create.int v = -key - 1;
+    return v / 16384;
+}
+create.mod Sched::idOf(int key).int {
+    return 16383 - (key & 16383);
+}
+create.mod Sched::due(ptr h, int now).int {
+    create.int e = PQ::empty(h);
+    if (e != 0) { return 0; }
+    create.int topKey = PQ::top(h);
+    create.int t = Sched::endOf(topKey);
+    if (t <= now) { return 1; }
+    return 0;
+}
+
+create.mod Main::main() {
+    create.int N = 0;
+    do.recv::N;
+
+    create.int tt[10005];
+    create.int mm[10005];
+    create.int pp[10005];
+    create.int endT[10005];
+    create.int startA[10005];
+    create.int usedL[10005];
+    create.int fs[10005];
+    create.int fL[10005];
+    create.int wq[10005];
+
+    create.int fcnt = 1;
+    fs[0] = 0;
+    fL[0] = N;
+
+    create.int cnt = 0;
+    create.int reading = 1;
+    create.int tv = 0;
+    create.int mv = 0;
+    create.int pv = 0;
+    for <ri = 0>; reading == 1; ri++ {
+        do.recv::tv;
+        do.recv::mv;
+        do.recv::pv;
+        if (tv == 0 && mv == 0 && pv == 0) {
+            reading = 0;
+        } else {
+            tt[cnt] = tv;
+            mm[cnt] = mv;
+            pp[cnt] = pv;
+            cnt = cnt + 1;
+        }
+    }
+
+    create.ptr h = PQ::alloc(cnt + 2);
+    create.int now = 0;
+    if (cnt > 0) { now = tt[0]; }
+    create.int nextIn = 0;
+    create.int qh = 0;
+    create.int qt = 0;
+    create.int waited = 0;
+    create.int lastEnd = now;
+    create.int guard = 1;
+
+    for <step = 0>; guard == 1; step++ {
+        // 1. 同一时刻先释放所有到期进程
+        for <r = 0>; Sched::due(h, now) == 1; r++ {
+            create.int key = PQ::pop(h);
+            create.int id = Sched::idOf(key);
+            Mem::give(fs, fL, &fcnt, startA[id], usedL[id]);
+        }
+
+        // 2. 再依次尝试等待队列，队头失败即停止
+        create.int wstop = 0;
+        for <w = 0>; qh < qt && wstop == 0; w++ {
+            create.int idq = wq[qh];
+            create.int a = Mem::take(fs, fL, &fcnt, mm[idq]);
+            if (a < 0) {
+                wstop = 1;
+            } else {
+                startA[idq] = a;
+                usedL[idq] = mm[idq];
+                create.int e = now + pp[idq];
+                endT[idq] = e;
+                PQ::push(h, -(e * 16384 + idq + 1));
+                if (e > lastEnd) { lastEnd = e; }
+                qh = qh + 1;
+            }
+        }
+
+        // 3. 最后按输入顺序处理该时刻的新请求
+        for <a2 = 0>; nextIn < cnt && tt[nextIn] == now; a2++ {
+            create.int idn = nextIn;
+            create.int addr = Mem::take(fs, fL, &fcnt, mm[idn]);
+            if (addr < 0) {
+                wq[qt] = idn;
+                qt = qt + 1;
+                waited = waited + 1;
+            } else {
+                startA[idn] = addr;
+                usedL[idn] = mm[idn];
+                create.int e2 = now + pp[idn];
+                endT[idn] = e2;
+                PQ::push(h, -(e2 * 16384 + idn + 1));
+                if (e2 > lastEnd) { lastEnd = e2; }
+            }
+            nextIn = nextIn + 1;
+        }
+
+        // 4. 推进到下一事件时刻
+        create.int empty = PQ::empty(h);
+        if (nextIn >= cnt && empty != 0) {
+            guard = 0;
+        } else {
+            create.int nt = 1000000000000000000;
+            if (nextIn < cnt) { nt = tt[nextIn]; }
+            if (empty == 0) {
+                create.int topKey = PQ::top(h);
+                create.int e3 = Sched::endOf(topKey);
+                if (e3 < nt) { nt = e3; }
+            }
+            now = nt;
+        }
+    }
+
+    do.emit::lastEnd;
+    do.emit::waited;
+    PQ::free(h);
+}

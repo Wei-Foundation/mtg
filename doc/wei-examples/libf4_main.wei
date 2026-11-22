@@ -1,0 +1,6 @@
+import libf4;
+create.mod Main::main() {
+    create.ptr a = __rt_alloc(32);
+    Lib::f(a, 1);
+    do.emit::Lib::digits(a);
+}

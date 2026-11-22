@@ -76,6 +76,28 @@ int main() {
     const std::string zh2 = tokenDump("输出 \"你好\";", wei::Dialect::Chinese);
     check(zh2.find("B{输出}") != std::string::npos, "Chinese builtin 输出", zh2);
 
+    // 依赖管理特有关键字（中文别名 → 高亮为关键字）
+    const std::string dep = tokenDump("依赖 需 供给 提供 包 用 引入", wei::Dialect::Chinese);
+    check(dep.find("K{依赖}") != std::string::npos, "Chinese keyword 依赖", dep);
+    check(dep.find("K{需}") != std::string::npos, "Chinese keyword 需", dep);
+    check(dep.find("K{供给}") != std::string::npos, "Chinese keyword 供给", dep);
+    check(dep.find("K{提供}") != std::string::npos, "Chinese keyword 提供", dep);
+    check(dep.find("K{包}") != std::string::npos, "Chinese keyword 包", dep);
+    check(dep.find("K{用}") != std::string::npos, "Chinese keyword 用", dep);
+    check(dep.find("K{引入}") != std::string::npos, "Chinese keyword 引入", dep);
+
+    // 优先队列标准库中文别名（高亮为关键字）
+    const std::string pq = tokenDump("优先队列 建 大小 零素 顶 推 弹 清 回收", wei::Dialect::Chinese);
+    check(pq.find("K{优先队列}") != std::string::npos, "Chinese keyword 优先队列", pq);
+    check(pq.find("K{建}") != std::string::npos, "Chinese keyword 建", pq);
+    check(pq.find("K{大小}") != std::string::npos, "Chinese keyword 大小", pq);
+    check(pq.find("K{零素}") != std::string::npos, "Chinese keyword 零素", pq);
+    check(pq.find("K{顶}") != std::string::npos, "Chinese keyword 顶", pq);
+    check(pq.find("K{推}") != std::string::npos, "Chinese keyword 推", pq);
+    check(pq.find("K{弹}") != std::string::npos, "Chinese keyword 弹", pq);
+    check(pq.find("K{清}") != std::string::npos, "Chinese keyword 清", pq);
+    check(pq.find("K{回收}") != std::string::npos, "Chinese keyword 回收", pq);
+
     const std::string wy = tokenDump("吾有一數 曰甲。其值為十。書之甲。", wei::Dialect::Classical);
     std::cout << "  (classical dump) " << wy << "\n";
     check(wy.find("K{吾有一數}") != std::string::npos, "classical declaration", wy);
@@ -83,6 +105,14 @@ int main() {
     check(wy.find("N{十}") != std::string::npos, "classical numeral is a number", wy);
     check(wy.find("P{。}") != std::string::npos, "classical punctuation", wy);
     check(wy.find("I{甲}") != std::string::npos, "classical variable name", wy);
+
+    // 简体文言关键字与新增规则
+    const std::string wy2 = tokenDump("吾有一数 曰甲 曰三。", wei::Dialect::Classical);
+    check(wy2.find("K{吾有一数}") != std::string::npos, "simplified classical declaration", wy2);
+    const std::string wy3 = tokenDump("每当 甲 不大于 五 {", wei::Dialect::Classical);
+    check(wy3.find("K{每当}") != std::string::npos, "simplified classical while", wy3);
+    check(wy3.find("K{不大于}") != std::string::npos, "simplified classical compare", wy3);
+    check(wei::dialectFromKey("wy") == wei::Dialect::Classical, "dialectFromKey wy alias");
 
     auto diags = wei::parseDiagnostics(kE0277);
     check(diags.size() == 2, "two diagnostics parsed", std::to_string(diags.size()));
@@ -116,7 +146,7 @@ int main() {
     check(wei::completions("__", wei::Dialect::Wei27, "").size() >= 5, "builtin completions");
     check(wei::completions("数组", wei::Dialect::Wei27, "").size() >= 1, "snippet completion by label");
 
-    check(wei::snippets().size() == 7, "7 snippets");
+    check(wei::snippets().size() == 9, "9 snippets");
     check(std::string(wei::dialectArg(wei::Dialect::Chinese)) == "zh", "Chinese -std alias");
     check(std::string(wei::dialectArg(wei::Dialect::Classical)) == "wenyan", "Classical -std alias");
     check(std::string(wei::dialectArg(wei::Dialect::Wei27)).empty(), "Wei27 has no -std flag");

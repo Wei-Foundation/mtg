@@ -1,0 +1,17 @@
+import bigint;
+create.mod Main::main() {
+    create.ptr a = Big::alloc(8);
+    create.ptr b = Big::alloc(8);
+    create.ptr c = Big::alloc(8);
+    create.ptr t = Big::alloc(8);
+    Big::fromInt(a, 5);
+    Big::fromInt(b, 12);
+    Big::sub(a, b, c, t);   // 5 - 12 = -7
+    do.emit::Big::sign(c);
+    do.emit::Big::limb(c, 0);
+    // 12 - 5 = 7
+    Big::sub(b, a, c, t);
+    do.emit::Big::sign(c);
+    do.emit::Big::limb(c, 0);
+    Big::free(a); Big::free(b); Big::free(c); Big::free(t);
+}

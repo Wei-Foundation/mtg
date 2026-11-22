@@ -1,0 +1,7 @@
+create.mod Main::main() {
+    create.int a = 5;
+    create.ptr.int p = &a;
+    do.emit::*p;
+    *p = 9;
+    do.emit::a;
+}

@@ -1,0 +1,6 @@
+create.mod Main::main() {
+    create.int n = 7;
+    do.emit::sizeof(int);
+    create.double d = cast(double, n);
+    do.emit::d;
+}

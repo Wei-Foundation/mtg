@@ -1,0 +1,18 @@
+create.mod Main::main() {
+    create.int a = 0;
+    create.int i = 0;
+    while (i < 10) {
+        i = i + 1;
+        if (i == 3) { continue; }
+        if (i == 8) { break; }
+        a = a + i;
+    }
+    do.emit::a;
+    create.int b = 0;
+    for <j>; j <= 6; j++ {
+        if (j == 2) { continue; }
+        if (j == 5) { break; }
+        b = b + j;
+    }
+    do.emit::b;
+}

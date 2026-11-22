@@ -1,0 +1,8 @@
+create.mod Main::main() {
+    create.int x = 2;
+    match (x) {
+        1: { do.emit::"one"; }
+        2: { do.emit::"two"; }
+        3: { do.emit::"three"; }
+    }
+}

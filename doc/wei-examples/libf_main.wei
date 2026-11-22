@@ -1,0 +1,7 @@
+import libf;
+create.mod Main::main() {
+    create.ptr a = __rt_alloc(32);
+    Lib::fromInt(a, 1);
+    do.emit::Lib::digits(a);
+    do.emit::a[2];
+}

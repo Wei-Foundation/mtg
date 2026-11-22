@@ -1,0 +1,19 @@
+import pq;
+
+create.mod Main::main() {
+    create.ptr h = PQ::alloc(16);
+    PQ::push(h, 5);
+    PQ::push(h, 2);
+    PQ::push(h, 9);
+    PQ::push(h, 1);
+    PQ::push(h, 7);
+    do.emit::PQ::size(h);
+    do.emit::PQ::top(h);
+    do.emit::PQ::pop(h);
+    do.emit::PQ::pop(h);
+    do.emit::PQ::pop(h);
+    do.emit::PQ::pop(h);
+    do.emit::PQ::pop(h);
+    do.emit::PQ::empty(h);
+    PQ::free(h);
+}

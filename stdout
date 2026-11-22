@@ -1,0 +1,15 @@
+// 簡體文言示例：模块函数 + 简体关键字 + 注释豁免
+// 注释里的「歸回」「負數」「吾有一術」应原样保留。
+create.mod  數學::進(int n).int {
+    return n + 1;
+}
+create.mod Main::main() {
+    create.int  甲  = 3;
+    do.emit:: 甲;
+    if ( 甲 <= 5 ) {
+        do.emit:: "甲不大於五";
+    } else {
+        do.emit:: "甲大於五";
+    }
+    do.emit:: 數學::進(甲);
+}

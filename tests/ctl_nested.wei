@@ -1,0 +1,14 @@
+create.mod Main::main() {
+    create.int total = 0;
+    create.int i = 0;
+    while (i < 3) {
+        create.int j = 0;
+        for <k>; k <= 4; k++ {
+            if (k == 2) { continue; }
+            if (k == 4) { break; }
+            total = total + 1;
+        }
+        i = i + 1;
+    }
+    do.emit::total;
+}

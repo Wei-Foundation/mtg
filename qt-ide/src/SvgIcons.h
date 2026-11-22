@@ -28,6 +28,6 @@ QIcon icon(Id id, const QColor& color, int size = 18);
 // 8-stage compiler pipeline diagram). These are complete SVG documents.
 QString logoDocument();
 QString emptyDocument(const QColor& color);
-QString pipelineDocument(const QColor& accent, const QColor& muted);
+QString pipelineDocument(const QColor& accent, const QColor& muted, const QColor& text);
 
 } // namespace SvgIcons

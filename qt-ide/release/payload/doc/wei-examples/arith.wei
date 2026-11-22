@@ -1,0 +1,10 @@
+create.mod Main::main() {
+    create.int a = 17;
+    create.int b = 5;
+    do.emit::a + b;
+    do.emit::a - b;
+    do.emit::a * b;
+    do.emit::a / b;
+    do.emit::a % b;
+    do.emit::-a;
+}

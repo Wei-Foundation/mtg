@@ -1,0 +1,9 @@
+create.mod Main::main() {
+    do.emit::3 == 3;
+    do.emit::3 != 4;
+    do.emit::2 < 3;
+    do.emit::5 >= 5;
+    do.emit::true && false;
+    do.emit::true || false;
+    do.emit::!false;
+}

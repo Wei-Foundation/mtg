@@ -1,0 +1,263 @@
+// bigint.wei — Wei 标准库：任意精度有符号整数 (arbitrary-precision integer)
+//
+// 表示法（小端 32 位 limb，低位在前）：
+//   b[0]      = 符号：0 表示非负，1 表示负
+//   b[1]      = 有效 limb 个数 n（n==0 表示 0）
+//   b[2..n+1] = 每个 limb ∈ [0, 2^16)，基 2^16
+//
+// 容量在创建时给定（最大 limb 数）；所有运算结果写入调用者提供的 out，
+// 不分配新内存，热点路径无函数调用与堆分配开销。
+// 用法：先 Big::alloc 分配，再 fromInt / add / sub / mul，最后 Big::free。
+//
+// 注意：Wei 的 ptr 索引结果须先存入 int 临时变量才能参与算术。
+
+// 基 = 2^16；每个 limb 用普通 64 位 int 即可容纳两次 32 位相乘 + 进位。
+
+export create.mod Big::alloc(int cap).ptr {
+    create.ptr b = __rt_alloc((cap + 2) * 8);
+    b[0] = 0;
+    b[1] = 0;
+    return b;
+}
+
+export create.mod Big::free(ptr b) {
+    __rt_free(b);
+}
+
+export create.mod Big::clear(ptr b) {
+    b[0] = 0;
+    b[1] = 0;
+}
+
+// 复制：out = a
+export create.mod Big::copy(ptr a, ptr out) {
+    create.int n = a[1];
+    create.int i = 0;
+    while (i < n) {
+        out[i + 2] = a[i + 2];
+        i = i + 1;
+    }
+    out[1] = n;
+    out[0] = a[0];
+}
+
+export create.mod Big::isZero(ptr b).int {
+    create.int n = b[1];
+    if (n == 0) { return 1; }
+    return 0;
+}
+
+// 返回 1（正）/ -1（负）/ 0（零）
+export create.mod Big::sign(ptr b).int {
+    create.int n = b[1];
+    if (n == 0) { return 0; }
+    create.int s = b[0];
+    if (s == 0) { return 1; }
+    return 0 - 1;
+}
+
+// 用 64 位 int 初始化
+export create.mod Big::fromInt(ptr b, int v) {
+    b[0] = 0;
+    b[1] = 0;
+    create.int neg = 0;
+    if (v < 0) { neg = 1; v = 0 - v; }
+    while (v > 0) {
+        create.int d = v % 65536;
+        create.int n = b[1];
+        b[n + 2] = d;
+        b[1] = n + 1;
+        v = v / 65536;
+    }
+    b[0] = neg;
+}
+
+// 比较绝对值：a>b 返回 1，a<b 返回 -1，相等返回 0
+export create.mod Big::cmpAbs(ptr a, ptr b).int {
+    create.int na = a[1];
+    create.int nb = b[1];
+    if (na > nb) { return 1; }
+    if (na < nb) { return 0 - 1; }
+    create.int i = na - 1;
+    while (i >= 0) {
+        create.int av = a[i + 2];
+        create.int bv = b[i + 2];
+        if (av > bv) { return 1; }
+        if (av < bv) { return 0 - 1; }
+        i = i - 1;
+    }
+    return 0;
+}
+
+// 带符号比较
+export create.mod Big::cmp(ptr a, ptr b).int {
+    create.int sa = Big::sign(a);
+    create.int sb = Big::sign(b);
+    if (sa > sb) { return 1; }
+    if (sa < sb) { return 0 - 1; }
+    if (sa == 0) { return 0; }
+    create.int c = Big::cmpAbs(a, b);
+    if (sa < 0) { return 0 - c; }
+    return c;
+}
+
+// 绝对值加法：out = |a| + |b|
+export create.mod Big::addAbs(ptr a, ptr b, ptr out) {
+    create.int na = a[1];
+    create.int nb = b[1];
+    create.int n = na;
+    if (nb > n) { n = nb; }
+    create.int carry = 0;
+    create.int i = 0;
+    while (i < n) {
+        create.int av = 0;
+        create.int bv = 0;
+        if (i < na) { av = a[i + 2]; }
+        if (i < nb) { bv = b[i + 2]; }
+        create.int s = av + bv + carry;
+        if (s >= 65536) {
+            s = s - 65536;
+            carry = 1;
+        } else {
+            carry = 0;
+        }
+        out[i + 2] = s;
+        i = i + 1;
+    }
+    if (carry > 0) {
+        out[n + 2] = carry;
+        n = n + 1;
+    }
+    out[0] = 0;
+    out[1] = n;
+}
+
+// 绝对值减法：out = |a| - |b|，要求 |a| >= |b|
+export create.mod Big::subAbs(ptr a, ptr b, ptr out) {
+    create.int na = a[1];
+    create.int nb = b[1];
+    create.int borrow = 0;
+    create.int i = 0;
+    while (i < na) {
+        create.int av = a[i + 2];
+        create.int bv = 0;
+        if (i < nb) { bv = b[i + 2]; }
+        create.int d = av - bv - borrow;
+        if (d < 0) {
+            d = d + 65536;
+            borrow = 1;
+        } else {
+            borrow = 0;
+        }
+        out[i + 2] = d;
+        i = i + 1;
+    }
+    create.int n = na;
+    while (n > 0) {
+        create.int t = out[n + 1];
+        if (t != 0) { break; }
+        n = n - 1;
+    }
+    out[0] = 0;
+    out[1] = n;
+}
+
+// 取反：out = -a
+export create.mod Big::neg(ptr a, ptr out) {
+    create.int n = a[1];
+    create.int i = 0;
+    while (i < n) {
+        out[i + 2] = a[i + 2];
+        i = i + 1;
+    }
+    out[1] = n;
+    if (n == 0) { out[0] = 0; return; }
+    create.int s = a[0];
+    if (s == 0) { out[0] = 1; } else { out[0] = 0; }
+}
+
+// 带符号加法：out = a + b（out 可与 a 或 b 相同）
+export create.mod Big::add(ptr a, ptr b, ptr out) {
+    create.int sa = a[0];
+    create.int sb = b[0];
+    if (sa == sb) {
+        Big::addAbs(a, b, out);
+        out[0] = sa;
+        return;
+    }
+    create.int c = Big::cmpAbs(a, b);
+    if (c == 0) { out[0] = 0; out[1] = 0; return; }
+    if (c > 0) {
+        Big::subAbs(a, b, out);
+        out[0] = sa;
+    } else {
+        Big::subAbs(b, a, out);
+        out[0] = sb;
+    }
+}
+
+// 带符号减法：out = a - b（out 可与 a 或 b 相同，用临时 limb 缓冲）
+export create.mod Big::sub(ptr a, ptr b, ptr out, ptr tmp) {
+    Big::neg(b, tmp);
+    Big::add(a, tmp, out);
+}
+
+// 任意精度乘法：out = a * b（schoolbook O(n*m)，支持超大数）
+export create.mod Big::mul(ptr a, ptr b, ptr out) {
+    create.int na = a[1];
+    create.int nb = b[1];
+    out[1] = 0;
+    out[0] = 0;
+    if (na == 0 || nb == 0) { return; }
+    // 清零本运算会触及的输出区，避免复用 out 时读到上一轮的残留。
+    // 注意：out 不得与 a / b 别名（schoolbook 需要同时读 a、写 out）。
+    create.int clr = 0;
+    while (clr < na + nb + 1) {
+        out[clr + 2] = 0;
+        clr = clr + 1;
+    }
+    create.int sa = a[0];
+    create.int sb = b[0];
+    if (sa != sb) { out[0] = 1; }
+    create.int i = 0;
+    while (i < na) {
+        create.int j = 0;
+        create.int carry = 0;
+        create.int av = a[i + 2];
+        while (j < nb) {
+            create.int k = i + j;
+            create.int cur = out[k + 2];
+            create.int bv = b[j + 2];
+            create.int prod = av * bv + cur + carry;
+            out[k + 2] = prod % 65536;
+            carry = prod / 65536;
+            j = j + 1;
+        }
+        create.int k = i + nb;
+        while (carry > 0) {
+            create.int cur = out[k + 2];
+            create.int sum = cur + carry;
+            out[k + 2] = sum % 65536;
+            carry = sum / 65536;
+            k = k + 1;
+        }
+        i = i + 1;
+    }
+    create.int n = na + nb;
+    while (n > 0) {
+        create.int t = out[n + 1];
+        if (t != 0) { break; }
+        n = n - 1;
+    }
+    out[1] = n;
+}
+
+// 有效 limb 数
+export create.mod Big::digits(ptr b).int {
+    return b[1];
+}
+
+// 取第 i 个 limb（0-based，低位在前）
+export create.mod Big::limb(ptr b, int i).int {
+    return b[i + 2];
+}

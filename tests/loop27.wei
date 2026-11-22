@@ -1,0 +1,8 @@
+create.mod Main::main() {
+    create.int n = 3;
+    while ( n <= 5 ) {
+        do.emit:: n;
+        n = n + 1;
+    }
+    do.emit:: "done";
+}

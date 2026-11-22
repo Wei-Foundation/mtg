@@ -208,7 +208,7 @@ digit  = "0".."9"
 
 编译器也接受中文标识符（如 `总和`、`甲`），以及反引号包裹的标识符 `` `class` ``，后者强制把关键字当作普通名字使用。
 
-关键字的完整三方言清单、类别与实现状态见**附录 C 总关键字表**（规范性）。下文按类别概述。关键字分两类。类型关键字：`int`、`double`、`bool`、`char`、`omni`、`ptr`、`auto`、`tuple`，以及定宽类型 `i8`、`i16`、`i32`、`i64`、`u8`、`u16`、`u32`、`u64`、`f32`、`f64`。语句与声明关键字：`create`、`mod`、`part`、`if`、`else`、`while`、`for`、`loop`、`return`、`break`、`continue`、`switch`、`case`、`default`、`match`、`do`、`emit`、`recv`、`true`、`false`、`null`、`enum`、`import`、`require`、`export`、`compiletime`、`when`、`then`、`forall`、`exists`、`cast`、`sizeof`、`new`、`delete`、`is`、`in`、`and`、`or`、`not`。
+关键字的完整三方言清单、类别与实现状态见**附录 C 总关键字表**（规范性）。下文按类别概述。关键字分两类。类型关键字：`int`、`double`、`bool`、`char`、`omni`、`ptr`、`auto`、`tuple`，以及定宽类型 `i8`、`i16`、`i32`、`i64`、`u8`、`u16`、`u32`、`u64`、`f32`、`f64`。语句与声明关键字：`create`、`mod`、`part`、`if`、`else`、`while`、`for`、`loop`、`return`、`break`、`continue`、`switch`、`case`、`default`、`match`、`do`、`emit`、`recv`、`pause`、`true`、`false`、`null`、`enum`、`import`、`require`、`export`、`compiletime`、`when`、`then`、`forall`、`exists`、`cast`、`sizeof`、`new`、`delete`、`is`、`in`、`and`、`or`、`not`。
 
 <Callout type="warning" title="没有 float，也没有英文 repeat">
 浮点类型叫 `double`（或 `f32` / `f64`），没有 `float` 关键字。计数循环用 `loop(N)`，英文 `repeat` 不是关键字（中文方言的 `重复` 才是）。`module` 也不是关键字，模块一律用 `mod`。
@@ -884,7 +884,21 @@ create.mod Main::main() {
 42
 ```
 
-编译器在单态化阶段实例化泛型。显式类型实参 `Box::id<int>(42)` 要求尖括号内是标识符形态；用内建类型关键字作显式实参当前不被解析器接受，推荐依赖推断。
+编译器在单态化阶段实例化泛型。显式类型实参支持标识符（自定义类型）、全部内建类型关键字（含 `ptr.int` 这类链式类型名），以及推断占位符 `_`：
+
+```text
+create.mod Pair::first<A, B>(A a, B b).A {
+    return a;
+}
+create.mod Main::main() {
+    do.emit::Pair::first(42, 2.5);              // A=int, B=double → 42
+    do.emit::Pair::first<int, double>(7, 2.5);  // 全显式 → 7
+    do.emit::Pair::first<int, _>(8, 2.5);       // B 由第二个实参推导 → 8
+    do.emit::Pair::first<_, double>(9, 2.5);    // A 由第一个实参推导 → 9
+}
+```
+
+`_` 必须能从对应位置的实参推导出类型，否则该调用保留原样并在后端报"未定义函数"。显式类型实参的个数必须与类型形参一致；尖括号只有在"类型实参列表 + `>` + `(`"形状下才被识别为泛型调用，`a < b` 这类比较表达式不受影响。完整示例见 `doc/wei-examples/generic.wei`。
 
 ### 7.5 模块体与部件 part
 
@@ -1032,7 +1046,9 @@ B
 
 ### 9.3 do.recv::
 
-`do.recv::变量;` 从标准输入读一行存入变量。下例读入一个整数并加一输出（运行时输入 `41`）：
+`do.recv::变量;` 从标准输入读取**一个 64 位整数**存入变量。底层使用 CRT `scanf("%lld")` 的带缓冲输入：空格、制表符、换行都只是分隔符，所以一次粘贴全部数据、一行写多个整数、文件重定向、管道输入都能按调用顺序逐个读出；负数照常支持。输入结束（EOF）或遇到非数字时变量被置 `0`，不会在文件末尾卡住。
+
+下例读入一个整数并加一输出：
 
 ```text
 create.mod Main::main() {
@@ -1048,7 +1064,57 @@ create.mod Main::main() {
 42
 ```
 
-`do.emit::` 只写标准输出，不写标准错误。
+一次 `do.recv::` 只消费一个整数，不会吃掉整行。下面三行连续读取：
+
+```text
+create.mod Main::main() {
+    create.int a = 0;
+    create.int b = 0;
+    create.int c = 0;
+    do.recv::a;
+    do.recv::b;
+    do.recv::c;
+    do.emit::a;
+    do.emit::b;
+    do.emit::c;
+}
+```
+
+输入 `41 1 2`（同一行）或分三行写，输出都是：
+
+```text
+41
+1
+2
+```
+
+EOF 示例：只输入 `41 1`，第三次读取得到 `0`。可运行示例：`doc/wei-examples/input_paste.wei`。
+
+### 9.4 do.pause
+
+`do.pause;` 把默认提示 `按任意键继续···` 写到标准输出，**不换行**；等待一次按键后补一个换行并继续。`do.pause::"提示语";` 使用自定义提示。语义类似 Cmd 的 `pause`：按键不回显，不必按回车；中文/文言方言写 `暂停` / `暂停::"提示语";`。
+
+```text
+create.mod Main::main() {
+    do.emit::"start";
+    do.pause;
+    do.pause::"自定义提示语！";
+    do.emit::"end";
+}
+```
+
+终端表现：
+
+```text
+start
+按任意键继续···[按键]
+自定义提示语！[按键]
+end
+```
+
+实现上 Windows 用 `_getch()` 直接读控制台按键，Linux 用 `read(0, &ch, 1)`；两者都不依赖 `do.recv::` 的缓冲。Windows 下 `_getch` 读的是控制台输入而不是被重定向的 stdin，因此 `do.pause` 应在交互式终端使用；批处理/OJ 场景请去掉该语句。
+
+`do.emit::` 只写标准输出，不写标准错误。交互式示例：`doc/wei-examples/pause_demo.wei`。
 
 <!--cont-->
 
@@ -1271,9 +1337,145 @@ create.mod Main::main() {
 
 `require <模块名>` 是带存在性检查的导入，模块名按 `lib/模块名.wei` 解析（点号转成路径分隔符），找不到即报错。`require 《模块名》` 是中文括号写法。
 
-### 13.3 预编译模块
+### 13.3 依赖声明特有关键字
+
+Wei 为依赖管理提供一组**模块成员级**声明关键字，写在 `create.mod 模块名::关键字(列表)` 的位置（语法与 `priority(N)` 一致）：
+
+| wei27 | 中文别名 | 含义 |
+|---|---|---|
+| `depends` | `依赖` | 声明本模块依赖的其它模块 |
+| `require` | `需` | 带存在性检查的依赖 |
+| `provides` | `供给`、`提供` | 声明本模块对外提供的符号 |
+| `package` | `包` | 包声明（设置命名空间前缀） |
+| `use` | `用` | 导入并绑定短名/别名 |
+| `import` | `引入`（`导入` 亦可） | 导入模块 |
+
+中文别名映射到已有的 wei27 token，Parser 的 `is_req` / `is_prov` / package / use 判定无需改动即可识别。默认 `-std:wei27` 与 `-std:zh` 两种模式都可用。
+
+示例（默认模式写中文别名）：
+
+```text
+create.mod 数学::依赖();
+create.mod 数学::加(int 甲, int 乙).int { return 甲 + 乙; }
+create.mod 数学::供给(加);
+create.mod 主::main() {
+    do.emit::数学::加(2, 3);
+}
+```
+
+依赖声明记录到 Parser 的依赖图（"我用到谁"的显式契约），`requires()` 声明的模块会按 `lib/模块名.wei` 就近加载，不必手写 `import`。
+
+### 13.4 预编译模块
 
 `mtg precompile <库.wei>` 把库预编译成 `.mod` 接口文件。导入时若存在未过期的 `.mod`，编译器直接反序列化，跳过词法与语法分析。
+
+### 13.5 标准库：二叉堆优先队列
+
+`pq.wei` 提供一个最大堆优先队列，支持任意多个独立实例。它是纯 Wei 源码实现的库模块，不依赖编译器内建：
+
+```wei
+import pq;
+
+create.mod Main::main() {
+    create.ptr h = PQ::alloc(16);
+    PQ::push(h, 5);
+    PQ::push(h, 2);
+    PQ::push(h, 9);
+    do.emit::PQ::size(h);   // 3
+    do.emit::PQ::top(h);    // 9
+    do.emit::PQ::pop(h);    // 9
+    do.emit::PQ::pop(h);    // 5
+    do.emit::PQ::pop(h);    // 2
+    PQ::free(h);
+}
+```
+
+接口（英文 / 中文别名等价）：
+
+| 英文接口 | 中文别名 | 说明 |
+|---|---|---|
+| `PQ::alloc(cap)` | `优先队列::建(cap)` | 分配容量为 `cap` 的堆，返回 `ptr` 句柄 |
+| `PQ::size(h)` | `优先队列::大小(h)` | 当前元素个数 |
+| `PQ::empty(h)` | `优先队列::零素(h)` | 为空返回 1，否则 0 |
+| `PQ::top(h)` | `优先队列::顶(h)` | 读最大元素（不移除） |
+| `PQ::push(h, v)` | `优先队列::推(h, v)` | 插入元素，O(log n) |
+| `PQ::pop(h)` | `优先队列::弹(h)` | 移除并返回最大元素，O(log n) |
+| `PQ::clear(h)` | `优先队列::清(h)` | 清空所有元素 |
+| `PQ::free(h)` | `优先队列::回收(h)` | 释放堆内存 |
+
+中文别名模块与英文接口在同一个 `import pq;` 下可用，默认 / 中文 / 文言三种模式均验证通过。
+
+实现约束：
+
+- 堆内存布局为 `h[0] = size`、`h[1..size] = 元素`（1-based）；由 `alloc` 分配、`free` 释放。
+- Wei 的 `ptr` 索引结果**不能直接参与算术**，库内所有读取都先存入 `int` 临时变量。
+- 中文模式规范化层为子串替换：中文标识符中若含 `空` 会被改成 `null`，故判空接口命名为 `零素` 而非 `已空`；`释放` 是语言关键字，故释放接口命名为 `回收`。
+- 容量由调用方保证，越界写入不会自动扩容。
+
+### 13.6 标准库：任意精度整数（bigint.wei）
+
+`bigint.wei` 提供**任意精度（无限精度）有符号整数**：位数只受分配容量限制，
+不受 Wei 内建 `int`（64 位）或 `-wide`（128 位）的位宽约束。它是纯 Wei 源码
+库模块，不依赖编译器内建，一次 `import bigint;` 即可使用。
+
+表示法为小端 **16 位 limb**（基 2^16），每个 limb ∈ [0, 65536)：
+
+```
+b[0]      = 符号：0 非负，1 负
+b[1]      = 有效 limb 个数 n（n==0 表示 0）
+b[2..n+1] =  limbs（低位在前）
+```
+
+```wei
+import bigint;
+
+create.mod Main::main() {
+    create.ptr a = Big::alloc(32);   // 容量 32 个 limb ≈ 512 位
+    create.ptr b = Big::alloc(32);
+    Big::fromInt(a, 1);
+    create.int i = 0;
+    while (i < 200) {                // 计算 2^200，远超 128 位
+        Big::add(a, a, b);
+        Big::copy(b, a);
+        i = i + 1;
+    }
+    do.emit::Big::digits(a);         // 13（200 = 12*16 + 8）
+    do.emit::Big::limb(a, 12);       // 256 = 2^8
+    Big::free(a); Big::free(b);
+}
+```
+
+接口一览：
+
+| 接口 | 说明 |
+|---|---|
+| `Big::alloc(cap)` | 分配容量为 `cap` limb 的大整数，返回 `ptr` 句柄 |
+| `Big::free(b)` | 释放句柄 |
+| `Big::clear(b)` | 清零 |
+| `Big::copy(a, out)` | 复制 |
+| `Big::fromInt(b, v)` | 用 64 位 `int` 初始化 |
+| `Big::isZero(b)` / `Big::sign(b)` | 判零 / 取符号（1/0/-1） |
+| `Big::cmpAbs(a, b)` / `Big::cmp(a, b)` | 绝对值比较 / 带符号比较 |
+| `Big::addAbs` / `Big::subAbs` | 绝对值加减（内部用） |
+| `Big::add(a, b, out)` | 带符号加法，支持 `out` 与输入别名 |
+| `Big::sub(a, b, out, tmp)` | 带符号减法，需额外临时句柄 |
+| `Big::neg(a, out)` | 取反 |
+| `Big::mul(a, b, out)` | schoolbook 乘法，O(n·m)；**out 不得与 a/b 别名** |
+| `Big::digits(b)` / `Big::limb(b, i)` | 有效 limb 数 / 取第 i 个 limb |
+
+正确性验证：2^200 = 13 limbs 且最高 limb=256；2^100 × 2^100 = 2^200；
+100! = 33 limbs；带符号减法 5−12 = −7、12−5 = 7 均正确。
+
+性能定位（与 `-wide` 的分工）：
+
+- `int`（默认 64 位）：最快，带溢出 panic。
+- `-wide`（128 位）：在本版本中已优化到与默认 `int` **同一速度**
+  （公平 A/B：1e8 次累加循环 ratio≈0.98×），适合已知不超过 128 位的热路径。
+- `bigint.wei`（任意精度）：纯库实现，加法 O(n)、乘法 O(n·m)，有函数调用
+  与循环开销；100! 约 20 ms。**它换来的是无位宽上限**，而不是与 `-wide`
+  相同的单指令速度——任意精度运算在数学上必须随位数线性增长，无法在固定
+  宽度寄存器上做到与 128 位单指令同速。需要极速且位数有上界时用 `-wide`，
+  需要突破位宽上限时用 `bigint.wei`。
 
 <!--cont-->
 
@@ -1493,19 +1695,28 @@ create.mod Main::main() {
 | 吾有一數 / 今有一數 | `create.int` | 吾有一言 | `create.char` |
 | 吾有一爻 | `create.bool` | 吾有一浮 | `create.double` |
 | 吾有一物 | `create.omni` | 吾有一指 | `create.ptr` |
-| 吾有一元 | `create.tuple` | 吾有一術 | `create.func` |
-| 曰 | `=`（命名引导时为空格） | 其值為 | `=` |
-| 若 | `if (` | 若非 | `if (!` |
-| 否則 / 不然 | `else` | 當 / 每當 | `while (` |
-| 遍歷 / 遍 | `for` | 凡 / 凡是 | `forall` |
-| 歸 / 還 | `return` | 書 / 書之 | `do.emit::` |
-| 輸入 / 取入 | `do.recv::` | 且 | `and` |
-| 或 | `or` | 非 | `not` |
-| 陽 | `true` | 陰 | `false` |
+| 吾有一元 | `create.tuple` | 吾有一模 | `create.mod` |
+| 吾有一術 / 今有一術 | `create.mod`（函数写作「吾有一術 曰模::法(参数).类型 { … }」） | 吾有一数 / 今有一数 | `create.int`（简体） |
+| 吾有一术 / 今有一术 | `create.mod`（简体） | 一数 / 一术 | `int` / `func`（简体裸类型） |
+| 曰 | `=`（命名引导时为空格） | 其值為 / 其值为 | `=` |
+| 即 / 乃 / 為 | `=` | 若 | `if (` |
+| 若非 | `if (!` | 設若 / 设若 / 假令 / 苟 / 誠 / 诚 | `if (` |
+| 否則 / 不然 / 抑或 | `else` | 當 / 当 / 每當 / 每当 | `while (` |
+| 遍歷 / 遍历 / 遍 | `for` | 凡 / 凡是 / 凡有 | `forall` |
+| 歸 / 还 / 止於此 | `return` | 書 / 書之 / 輸出 | `do.emit::` |
+| 輸入 / 取入 | `do.recv::` | 且 / 與 | `and` |
+| 或 / 抑或 | `or` | 非 | `not` |
+| 陽 / 真 | `true` | 陰 / 假 | `false` |
 
-算术：`加以→+`、`減以→-`、`乘以→*`、`除以→/`、`取餘/餘→%`。比较：`大於→>`、`小於→<`、`不大於→<=`、`等於→==`、`不等於→!=`。范围：`至/到→..`。
+算术：`加以→+`、`減以→-`、`乘以→*`、`除以→/`、`取餘/餘→%`。比较（简繁双向）：`大於/大于→>`、`小於/小于→<`、`不大於/不大于→<=`、`不小於/不小于→>=`、`等於/等于→==`、`不等於/不等于→!=`；文言惯用 `多於/勝於→>`、`少於/不及→<`。范围：`至/到→..`。
 
-虚词处理：`之→.`（成员访问），`者/也/焉/矣/其/此/而` 删除，`於/于→空格`，`負→-`，`。→;`。这些虚词是保留的，不能用作变量名。汉字数字（如 `二十五`、`一百二十三`）自动转成阿拉伯数字。
+虚词处理：`之→.`（成员访问），`者/也/焉/矣/其/此/而/夫/盖/故/是以/凡此` 删除，`於/于→空格`，`負→-`，`。→;`。这些虚词是保留的，不能用作变量名。汉字数字（如 `二十五`、`一百二十三`）自动转成阿拉伯数字。
+
+**简体与繁体。** 规则表同时接受简体和繁体写法：`吾有一数` 与 `吾有一數`、`每当` 与 `每當`、`不大于` 与 `不大於` 均可。
+
+**注释豁免。** `//` 行注释内的文字原样透传，不参与方言改写。故注释里写「歸回下一個位置」「負數亦可以」不会被改成「return回…」「-數亦可以」。字符串字面量同样豁免。
+
+**标识符约束。** 方言改写是逐词替换，不识别标识符边界：标识符内含算术词或虚词子串会被替换（`加一` → `+1`，`阶乘` → `阶*`）。命名须规避这些字；`-emit-norm:<文件>` 可导出归约后的 wei27 源码核对。
 
 ### 15.2 样例
 
@@ -1561,6 +1772,32 @@ create.mod Main::main() {
 
 ```text
 42
+```
+
+简体文言与模块函数（`吾有一術` 定义模块方法，简体关键字 `吾有一数`、`不大于`、`否则`）：
+
+```text
+吾有一術 曰數學::進(int n).int {
+    歸 n 加 一。
+}
+create.mod Main::main() {
+    吾有一数 曰甲 曰三。
+    書之 甲。
+    若 甲 不大于 五 {
+        書之 "甲不大於五"。
+    } 否则 {
+        書之 "甲大於五"。
+    }
+    書之 數學::進(甲)。
+}
+```
+
+输出：
+
+```text
+3
+甲不大於五
+4
 ```
 
 仓库附带的 `saolei.wenyan.wei`（约 370 行）以文言方言实现扫雷，涵盖数组、循环、函数、字符串拼接与栈式漫延等构造，可作为方言综合用例：
@@ -1847,7 +2084,7 @@ retType     = "int" | "double" | "char" | "bool" | "omni"
             | "ptr" | "tuple" | "Result" | IDENT ;
 
 block       = "{" { stmt } "}" ;
-stmt        = varDecl | assignStmt | callStmt | emitStmt | inputStmt
+stmt        = varDecl | assignStmt | callStmt | emitStmt | inputStmt | pauseStmt
             | ifStmt | whileStmt | forStmt | loopStmt | switchStmt
             | matchStmt | returnStmt | breakStmt | continueStmt | block ;
 
@@ -1862,6 +2099,7 @@ callStmt    = IDENT "::" IDENT "(" [ argList ] ")" [ "?" ] ";" ;
 emitStmt    = "do" "." "emit" "::" emitVal { "::" emitVal } ";" ;
 emitVal     = expr | "outlb" | "newline" ;
 inputStmt   = "do" "." "recv" "::" IDENT ";" ;
+pauseStmt   = "do" "." "pause" [ "::" STRING ] ";" ;
 
 ifStmt      = "if" "(" expr ")" block [ "else" block ] ;
 whileStmt   = "while" "(" expr ")" block ;
@@ -1953,7 +2191,7 @@ primary     = INT | DOUBLE | STRING | "true" | "false" | IDENT
 
 ## 附录 C：总关键字表
 
-本表穷举词法器识别的全部关键字（wei27 方言 157 个），并给出中文、文言两方言的对应写法、类别与实现状态，是 §2.3 的规范性展开；逐关键字的语法、语义与实现原理见附录 D。中文列取自词法关键字表与中文规范化规则；文言列取自文言改写规则（`—` 表示该方言无对应写法，须改用 wei27 或中文形式）。状态「实现」表示已进入语法分发；「保留」表示仅词法识别、用作关键字会报语法错误。反引号包裹（如 `` `class` ``）可把任意关键字强制按标识符使用（§2.3）。
+本表穷举词法器识别的全部关键字（wei27 方言 158 个），并给出中文、文言两方言的对应写法、类别与实现状态，是 §2.3 的规范性展开；逐关键字的语法、语义与实现原理见附录 D。中文列取自词法关键字表与中文规范化规则；文言列取自文言改写规则（`—` 表示该方言无对应写法，须改用 wei27 或中文形式）。状态「实现」表示已进入语法分发；「保留」表示仅词法识别、用作关键字会报语法错误。反引号包裹（如 `` `class` ``）可把任意关键字强制按标识符使用（§2.3）。
 
 | wei27 | 中文 | 文言 | 类别 | 状态 | 说明 |
 | --- | --- | --- | --- | --- | --- |
@@ -2013,6 +2251,7 @@ primary     = INT | DOUBLE | STRING | "true" | "false" | IDENT
 | `match` | 匹配 | — | 语句 | 实现 | 模式匹配（§6.7） |
 | `newline` | 换行 | — | 语句 | 实现 | 输出换行 |
 | `outlb` | 换行 | — | 语句 | 实现 | newline 别名 |
+| `pause` | 暂停、稍候 | 暫停、稍候 | 语句 | 实现 | 暂停等待按键（§9.4） |
 | `recv` | — | 輸入、输入、取入 | 语句 | 实现 | 输入（§9） |
 | `return` | 返回 | 止於此、歸、归、還、还 | 语句 | 实现 | 返回（§7.1） |
 | `switch` | — | — | 语句 | 实现 | 多分支（§6.6） |
@@ -2035,11 +2274,14 @@ primary     = INT | DOUBLE | STRING | "true" | "false" | IDENT
 | `false` | 假 | 陰、假 | 字面量 | 实现 | 布尔假（§2.4） |
 | `null` | 空 | — | 字面量 | 实现 | 空值（§2.4） |
 | `true` | 真 | 陽、真 | 字面量 | 实现 | 布尔真（§2.4） |
-| `depends` | — | — | 模块 | 实现 | 模块依赖 |
+| `depends` | 依赖 | — | 模块 | 实现 | 模块依赖（§13.3） |
 | `export` | — | — | 模块 | 实现 | 导出（§7.3） |
 | `from` | 来自 | — | 模块 | 实现 | 导入来源（§13） |
-| `import` | 导入 | — | 模块 | 实现 | 导入（§13） |
-| `provides` | — | — | 模块 | 实现 | 模块提供 |
+| `import` | 导入、引入 | — | 模块 | 实现 | 导入（§13） |
+| `provides` | 供给、提供 | — | 模块 | 实现 | 模块提供（§13.3） |
+| `require` | 需 | — | 模块 | 实现 | 存在性检查依赖（§13.3） |
+| `package` | 包 | — | 声明 | 实现 | 包声明（§13.3） |
+| `use` | 用 | — | 模块 | 实现 | 导入绑定（§13.3） |
 | `pub` | — | — | 模块 | 实现 | 导出别名 |
 | `require` | 包含 | — | 模块 | 实现 | 标准库导入（§13） |
 | `root` | — | — | 模块 | 实现 | 根模块 |
@@ -2121,7 +2363,7 @@ primary     = INT | DOUBLE | STRING | "true" | "false" | IDENT
 
 ## 附录 D：关键字详解与实现原理
 
-本附录是附录 C 总关键字表的规范性展开，逐关键字声明其语法形式、语义约束与实现原理（编译管线各阶段如何处理）。全部 157 个关键字中，95 个已进入语法分发（D.2–D.6），62 个仅词法保留（D.7）。实现原理以编译器源码实测为准，标注了已核实的 lowering 机制与已知限制；凡源码未支持者不作语义承诺。
+本附录是附录 C 总关键字表的规范性展开，逐关键字声明其语法形式、语义约束与实现原理（编译管线各阶段如何处理）。全部 158 个关键字中，96 个已进入语法分发（D.2–D.6），62 个仅词法保留（D.7）。实现原理以编译器源码实测为准，标注了已核实的 lowering 机制与已知限制；凡源码未支持者不作语义承诺。
 
 ### D.1 实现原理概述（编译管线）
 
@@ -2235,11 +2477,13 @@ primary     = INT | DOUBLE | STRING | "true" | "false" | IDENT
 
 **`match`** 语法：`match (expr) { <模式>: { ... } 匹配: { ... } }`；中文 `匹配` 同义。语义：按值与各模式相等匹配分支；当前无可用 `default`/`_` 通配兜底（§17.1），`匹配:` 分支在代码生成期被忽略。实现原理：`Kw_match`/`Kw_匹配`，`parseMatchStmt`（约 5718 行）建 `MatchStmt`（模式为字面量或标识符表达式）；`gen_stmt` 的 `MatchStmt` 分支（约 17586 行）把匹配值压栈，逐模式 `gen_expr` 后 `cmp`+`jne` 跳过、命中体末 `jmp` 出口；`default_body` 永不被解析填充，故无兜底。
 
-**`do`** 语法：`do.emit::...;` 或 `do.recv::变量;`，`do` 后必须接 `.` 与 `emit`/`recv`。语义：输入输出语句的前导词，本身无独立语义。实现原理：`Kw_do`，`parseStmt`（约 5358 行）消费 `do` 与 `.` 后按 `Kw_output`/`Kw_input` 分派到 `parseOutputStmt`/`parseInputStmt`，否则报"do 后期望 emit 或 recv"。
+**`do`** 语法：`do.emit::...;`、`do.recv::变量;` 或 `do.pause[::"提示语"];`，`do` 后必须接 `.` 与 `emit`/`recv`/`pause`。语义：输入输出与暂停语句的前导词，本身无独立语义。实现原理：`Kw_do`，`parseStmt` 消费 `do` 与 `.` 后按 `Kw_output`/`Kw_input`/`Kw_pause` 分派到 `parseOutputStmt`/`parseInputStmt`/`parsePauseStmt`，否则报"do 后期望 emit、recv 或 pause"。
 
-**`emit`** 语法：`do.emit::值[, 值...];`，可输出多个值、模块成员调用整体，或 `newline`/`outlb` 换行标记。语义：把各值按类型格式化打印到标准输出并各补一个换行。实现原理：词法 `emit`→`Kw_output`，`parseOutputStmt`（约 5617 行）建 `Output{values}`（换行标记折成空串 `StrLit`，借后端补的 `\n` 恰好输出一次换行）；`NativeGen` 经 `target_->emitOutput` 发射：win64 走 `printf` IAT（格式 `%lld\n`/`%s\n`/`%g\n`），linux64 走 `printf` PLT，double 经 `xmm0` 与变参约定。
+**`emit`** 语法：`do.emit::值::值...;`，可输出多个值、模块成员调用整体，或 `newline`/`outlb` 换行标记。语义：把各值按类型格式化打印到标准输出并各补一个换行。实现原理：词法 `emit`→`Kw_output`，`parseOutputStmt`（约 5617 行）建 `Output{values}`（换行标记折成空串 `StrLit`，借后端补的 `\n` 恰好输出一次换行）；`NativeGen` 经 `target_->emitOutput` 发射：win64 走 `printf` IAT（格式 `%lld\n`/`%s\n`/`%g\n`），linux64 走 `printf` PLT，double 经 `xmm0` 与变参约定。
 
-**`recv`** 语法：`do.recv::变量;`。语义：从标准输入读一个整数写入变量，读入后该变量的编译期常量传播被作废。实现原理：词法 `recv`→`Kw_input`，`parseInputStmt`（约 5675 行）建 `Input{var_name}`；`emitInput` 先 `known_const_.erase`，win64 用 `GetStdHandle(-10)`+`ReadFile` 读入 64 字节缓冲再以手写 ASCII→整数循环解析存槽，linux64 用 `scanf("%lld")` 经 PLT 写入变量地址。
+**`recv`** 语法：`do.recv::变量;`。语义：从标准输入读**一个** 64 位整数写入变量（空格/制表符/换行均为分隔符，一行可放多个整数，可一次粘贴全部数据），读入后该变量的编译期常量传播被作废；EOF 或格式错误写 0。实现原理：词法 `recv`→`Kw_input`，`parseInputStmt` 建 `Input{var_name}`；`emitInput` 先 `known_const_.erase`，win64 通过 msvcrt `scanf("%lld")` 的 IAT 调用写入变量地址，linux64 经 PLT 调用同一 CRT 函数；返回值不等于 1 时写 0，两个平台行为一致。
+
+**`pause`** 语法：`do.pause;` 或 `do.pause::"提示语";`；中文/文言可写 `暂停` / `暂停::"提示语";`。语义：先把提示（默认 `按任意键继续···`）写到标准输出且不换行，等待一次按键后再补一个换行并继续。实现原理：词法 `pause`→`Kw_pause`，`parsePauseStmt` 建 `Pause{prompt, has_prompt}`（提示语取 `StrLit` token 文本）；`ExprGen` 分派到 `Target::emitPause`：win64 用 `printf("%s", 提示)` + msvcrt `_getch()` IAT 调用，linux64 用 `printf` PLT + `read(0, &ch, 1)` 系统调用；按键不回显。Windows 下 `_getch` 读控制台输入而非重定向的 stdin，故该语句应在交互式环境使用。
 
 **`newline`** 语法：作为 `do.emit::` 的输出值之一，如 `do.emit::newline;` 或与其他值并列。语义：输出一个换行。实现原理：词法 `newline`→`Kw_换行`（与 `outlb` 同 token），`parseOutputStmt`（约 5644 行）把它折成空串 `StrLit{""}`，后端 `printf("%s\n", "")` 恰好产生一次换行（避免双换行缺陷，win64 与 linux64 行为一致）。
 

@@ -1,0 +1,4 @@
+import libx;
+create.mod Main::main() {
+    do.emit::Lib::triple(7);
+}

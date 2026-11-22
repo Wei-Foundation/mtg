@@ -1,0 +1,11 @@
+create.mod Demo {
+    part calc {
+        int base = 40;
+        int extra = 2;
+    }
+}
+create.mod Main::main() {
+    do.emit::Demo>calc.base;
+    do.emit::Demo>calc.extra;
+    do.emit::Demo>calc.base + Demo>calc.extra;
+}

@@ -1,0 +1,3 @@
+create.mod F priority(1)::init() {
+    do.emit::100;
+}

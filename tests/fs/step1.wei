@@ -1,0 +1,9 @@
+create.mod Main::main() {
+    do.emit::__fs_sep();
+    do.emit::__fs_exists(".");
+    do.emit::__fs_is_dir(".");
+    do.emit::__fs_is_file(".");
+    do.emit::__fs_mkdir("fs_tmpdir");
+    do.emit::__fs_is_dir("fs_tmpdir");
+    do.emit::__fs_rmdir("fs_tmpdir");
+}

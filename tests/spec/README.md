@@ -95,8 +95,15 @@ then / else，机器码不同（见 `generic_branch_fold.wei`）。
   hello/sum/squares/result-chain/generic-stress 中位数均落在 ~63 ms，B/A 在 0.96–1.01，
   **差异全在噪声内**。本环境编译时间被 ~63 ms 的 OS 地板（进程启动 + Defender 扫描
   生成 exe）主导，非编译器算法耗时；故阶段 1 + 提速相对原版**速度中性**，无可测 D1
-  回归。结构化哈希是真实算法改进，量级在 OS 地板之下，不虚报加速。真正的 D1 杠杆
-  （`doBuild` 二次 `generate`）已在 `src/main.cpp` 注释中记载为不可安全改动。
+  回归。结构化哈希是真实算法改进，量级在 OS 地板之下，不虚报加速。
+- D1 杠杆（`doBuild` 二次 `generate`）已于 2026-11-15 安全消除：第一遍按
+  `pe_data_rel_=0` 发射，数据区偏移确定后只回填依赖绝对地址的 disp32
+  （`NativeGen::add_data_reloc` + `Target::addDataRelocDelta`），不再重发全部函数。
+  hello/sum/squares/result-chain/generic_* 与 1500 函数大文件在 win64/linux64 下
+  与双遍旧路径**逐字节一致**（`WEI_CODEGEN_2PASS=1` 可切回对照）。
+  同一轮把 `funcReturnsDouble/String` / `funcIsAsync` 的每次线性扫 `mod_funcs_`
+  改为 `generate()` 开头建一次索引：1500 函数用例的代码生成 167 ms → 33 ms，
+  整次编译约 1.1 s → 0.09 s。
 
 ## 6. 复跑
 

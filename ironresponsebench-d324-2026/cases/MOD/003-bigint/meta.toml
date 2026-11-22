@@ -1,0 +1,13 @@
+id = "MOD-003X"
+name = "任意精度整数"
+category = "MOD"
+kind = "run"
+opt_levels = ["off", "on"]
+expected_stdout = "file:expected.stdout"
+expected_exit = 0
+platform = ["elf", "pe"]
+timeout_ms = 5000
+status = "active"
+xfail_reason = ""
+tags = ["bigint", "arbitrary-precision", "stdlib", "limb"]
+lang_adapters = ["wei"]

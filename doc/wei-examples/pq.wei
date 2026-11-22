@@ -1,0 +1,126 @@
+// pq.wei — Wei 标准库：二叉堆最大优先队列 (binary max-heap)
+// 内存布局: h[0] = 当前元素个数 size; h[1..size] = 堆元素 (1-based)
+// 由 PQ::alloc 分配, 由 PQ::free 释放; 支持任意多个独立实例。
+//
+// 注意: Wei 的 ptr 索引结果不能直接参与算术, 须先存入 int 临时变量。
+
+export create.mod PQ::alloc(int cap).ptr {
+    create.ptr h = __rt_alloc((cap + 1) * 8);
+    h[0] = 0;
+    return h;
+}
+
+export create.mod PQ::size(ptr h).int {
+    create.int n = h[0];
+    return n;
+}
+
+export create.mod PQ::empty(ptr h).int {
+    create.int n = h[0];
+    if (n == 0) { return 1; }
+    return 0;
+}
+
+export create.mod PQ::top(ptr h).int {
+    create.int v = h[1];
+    return v;
+}
+
+// 上滤: 把新元素放到末尾, 沿父链交换直到满足最大堆性质
+export create.mod PQ::push(ptr h, int v) {
+    create.int s = h[0];
+    create.int n = s + 1;
+    h[0] = n;
+    h[n] = v;
+    create.int i = n;
+    while (i > 1) {
+        create.int p = i / 2;
+        create.int hp = h[p];
+        create.int hi = h[i];
+        if (hp < hi) {
+            h[p] = hi;
+            h[i] = hp;
+            i = p;
+        } else {
+            i = 1;
+        }
+    }
+}
+
+// 下滤: 取走根, 把末元素放到根后沿较大的子节点下沉
+export create.mod PQ::pop(ptr h).int {
+    create.int maxv = h[1];
+    create.int n = h[0];
+    create.int last = h[n];
+    create.int rest = n - 1;
+    h[0] = rest;
+    if (n > 1) {
+        h[1] = last;
+        create.int i = 1;
+        create.int half = rest / 2;
+        while (i <= half) {
+            create.int l = i * 2;
+            create.int r = l + 1;
+            create.int child = l;
+            if (r < n) {
+                create.int hr = h[r];
+                create.int hl = h[l];
+                if (hr > hl) { child = r; }
+            }
+            create.int hc = h[child];
+            create.int hi = h[i];
+            if (hi < hc) {
+                h[child] = hi;
+                h[i] = hc;
+                i = child;
+            } else {
+                i = n;
+            }
+        }
+    }
+    return maxv;
+}
+
+export create.mod PQ::clear(ptr h) {
+    h[0] = 0;
+}
+
+export create.mod PQ::free(ptr h) {
+    __rt_free(h);
+}
+
+// ── 中文别名模块: 优先队列 ────────────────────────────────────
+// 与 PQ 完全等价, 供中文/文言方言源码使用。同一个 import pq; 即可调用。
+// 注意: "空" 是语言关键字, 故判空命名为 "已空"。
+
+export create.mod 优先队列::建(int cap).ptr {
+    return PQ::alloc(cap);
+}
+
+export create.mod 优先队列::大小(ptr h).int {
+    return PQ::size(h);
+}
+
+export create.mod 优先队列::零素(ptr h).int {
+    return PQ::empty(h);
+}
+
+export create.mod 优先队列::顶(ptr h).int {
+    return PQ::top(h);
+}
+
+export create.mod 优先队列::推(ptr h, int v) {
+    PQ::push(h, v);
+}
+
+export create.mod 优先队列::弹(ptr h).int {
+    return PQ::pop(h);
+}
+
+export create.mod 优先队列::清(ptr h) {
+    PQ::clear(h);
+}
+
+export create.mod 优先队列::回收(ptr h) {
+    PQ::free(h);
+}

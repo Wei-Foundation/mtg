@@ -1,0 +1,5 @@
+create.mod Main::main() {
+    create.int a = 9223372036854775807;
+    create.int b = a + 1;
+    do.emit::b;
+}

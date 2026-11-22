@@ -15,7 +15,7 @@ if not exist "%CMAKE_EXE%" (
   exit /b 1
 )
 
-echo Configuring Wei Studio...
+echo Configuring BlockFlow...
 "%CMAKE_EXE%" -S "%~dp0." -B "%~dp0build" -G Ninja ^
   -DCMAKE_PREFIX_PATH="%QT_DIR%" ^
   -DCMAKE_CXX_COMPILER="%MINGW_BIN%\g++.exe" ^
@@ -28,11 +28,11 @@ if errorlevel 1 goto failed
 
 echo Deploying Qt DLLs...
 if exist "%QT_BIN%\windeployqt.exe" (
-  "%QT_BIN%\windeployqt.exe" --no-translations "%~dp0build\WeiStudio.exe"
+  "%QT_BIN%\windeployqt.exe" --no-translations "%~dp0build\BlockFlow.exe"
 )
 
 echo.
-echo Done: %~dp0build\WeiStudio.exe
+echo Done: %~dp0build\BlockFlow.exe
 pause
 exit /b 0
 

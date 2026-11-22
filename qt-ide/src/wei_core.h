@@ -1,4 +1,4 @@
-// Wei Studio - Qt-free core (C++17).
+// BlockFlow - Qt-free core (C++17).
 // Language tables, tokenizer, diagnostic parsing and helper logic live here so
 // that they can be compiled and unit-tested without any Qt installation.
 #pragma once

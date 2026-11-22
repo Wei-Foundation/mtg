@@ -1,0 +1,12 @@
+create.mod Main::main() {
+    create.int n = 42;
+    create.double pi = 3.14;
+    create.bool flag = true;
+    create.char name = "wei";
+    create.auto guess = 100;
+    do.emit::n;
+    do.emit::pi;
+    do.emit::flag;
+    do.emit::name;
+    do.emit::guess;
+}

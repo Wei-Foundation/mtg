@@ -1,0 +1,12 @@
+create.mod Main::main() {
+    create.int score = 78;
+    if (score >= 90) {
+        do.emit::"A";
+    } else {
+        if (score >= 60) {
+            do.emit::"pass";
+        } else {
+            do.emit::"fail";
+        }
+    }
+}

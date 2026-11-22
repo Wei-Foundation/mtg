@@ -1,5 +1,12 @@
 #include "MainWindow.h"
 
+#include "HiDPI.h"
+#include "SvgIcons.h"
+#include "WindowEffects.h"
+#include "ReleaseInfo.h"
+
+#include <algorithm>
+
 #include <QAction>
 #include <QApplication>
 #include <QCheckBox>
@@ -8,40 +15,67 @@
 #include <QDialog>
 #include <QDialogButtonBox>
 #include <QDir>
+#include <QEvent>
 #include <QFile>
 #include <QFileDialog>
 #include <QFileInfo>
 #include <QFont>
 #include <QFormLayout>
 #include <QHBoxLayout>
+#include <QIcon>
 #include <QInputDialog>
 #include <QLabel>
 #include <QLineEdit>
 #include <QListWidget>
 #include <QListWidgetItem>
+#include <QMenu>
 #include <QMenuBar>
 #include <QMessageBox>
+#include <QMouseEvent>
 #include <QPalette>
 #include <QPushButton>
 #include <QSettings>
+#include <QShowEvent>
 #include <QSignalBlocker>
 #include <QSplitter>
-#include <QStatusBar>
-#include <QString>
+#include <QStackedWidget>
+#include <QTabBar>
 #include <QTabWidget>
 #include <QTextDocument>
 #include <QTextEdit>
-#include <QToolBar>
+#include <QTimer>
+#include <QToolButton>
+#include <QTreeWidget>
+#include <QTreeWidgetItem>
 #include <QVBoxLayout>
+#include <QWindow>
 
 namespace {
+
+// Panel tab order (kept in sync with the tabs created in createUi()).
+enum PanelTab {
+    ProblemsTab = 0,
+    OutputTab,
+    BuildTab,
+    DebugConsoleTab,
+    NormTab,
+    CodesTab,
+    PipelineTab,
+    HelpTab
+};
+
+// Activity bar page order.
+enum ActivityPage { ExplorerPage = 0, DebugPage = 1 };
+
 QString fromCore(const std::string& s) {
     return QString::fromUtf8(s.data(), static_cast<int>(s.size()));
 }
+
 std::string toCore(const QString& s) {
     const QByteArray b = s.toUtf8();
     return std::string(b.constData(), static_cast<size_t>(b.size()));
 }
+
 QTextEdit* makeLog(QWidget* parent) {
     auto* view = new QTextEdit(parent);
     view->setReadOnly(true);
@@ -51,9 +85,14 @@ QTextEdit* makeLog(QWidget* parent) {
     view->setFont(f);
     return view;
 }
+
+void styleSection(QLabel* label) {
+    label->setObjectName(QStringLiteral("SectionHead"));
+}
+
 const char* kHelpHtml = R"HTML(
-<h3>Wei Studio · 维语言原生 IDE</h3>
-<p>基于 Qt 6 Widgets 与仓库自带的 MTG 编译器，全程本机运行，无网络请求。</p>
+<h3>BlockFlow · 维语言 IDE</h3>
+<p>基于 Qt 6 Widgets 与仓库自带的 MTG 编译器，全程本机运行，无网络请求。界面参考 VS Code：标题栏、顶部菜单栏、活动栏、侧边栏、编辑区、底部面板与状态条。</p>
 <h4>快捷键</h4>
 <table>
 <tr><td><b>F5</b></td><td>编译并运行</td></tr>
@@ -63,33 +102,44 @@ const char* kHelpHtml = R"HTML(
 <tr><td><b>Ctrl+Space</b></td><td>代码补全</td></tr>
 <tr><td><b>Ctrl+/</b></td><td>注释 / 取消注释</td></tr>
 <tr><td><b>Tab / Shift+Tab</b></td><td>缩进 / 反缩进</td></tr>
+<tr><td><b>Ctrl+F2 / 点击行号槽</b></td><td>切换断点</td></tr>
+<tr><td><b>F6</b></td><td>启动 / 继续调试</td></tr>
+<tr><td><b>F10 / F11 / Shift+F11</b></td><td>单步跳过 / 步入 / 步出</td></tr>
+<tr><td><b>Shift+F5</b></td><td>停止调试</td></tr>
 </table>
+<h4>关于调试</h4>
+<p>mtg 是原生 AOT 编译器，不暴露解释器或调试协议。因此这里提供的是<b>源码级模拟调试</b>：逐行执行源码、维护变量表、计算整数表达式、命中断点时暂停。它不是机器级调试器，UI 中也如实标注。</p>
 <h4>工作流程</h4>
 <ol>
-<li>左侧「示例」打开 41 个官方示例，或「新建」写一份 .wei。</li>
-<li>顶部下拉框切换方言：Wei 27 / 中文 / 文言；不同方言会传给 -std。</li>
+<li>侧边栏「示例」打开官方示例，或「新建」写一份 .wei。</li>
+<li>顶部菜单栏 / 顶部栏切换方言：Wei 27 / 中文 / 文言。</li>
 <li>按 F5：调用 mtg build 生成原生程序，再运行并捕获 stdout/stderr。</li>
-<li>报错时切到「问题」面板，双击条目跳到出错行列；点「错误码手册」查 mtg explain。</li>
+<li>报错时切到「问题」面板，双击条目跳到出错行列；「错误码手册」查 mtg explain。</li>
 <li>「规范化源码」展示 -emit-norm 的方言改写结果（仅中文/文言会生成）。</li>
 <li>「校验示例」按 manifest.json 比对预期输出与退出码。</li>
 </ol>
-<p>编译选项里可切换 win64 / linux64、-check 强度、--verbose、-no-opt、-g、-ir、-wide 等。</p>
 )HTML";
+
 } // namespace
 
 MainWindow::MainWindow(const QString& repoRoot, QWidget* parent)
     : QMainWindow(parent), m_repoRoot(repoRoot) {
+    // The .ico is used by Windows for the taskbar / window icon. It is never
+    // rendered as a decorative logo inside the UI.
+    setWindowIcon(QIcon(QStringLiteral(":/icons/appicon.ico")));
+
     m_compiler = new Compiler(this);
-    if (!m_compiler->configure(repoRoot)) {
-        QMessageBox::warning(this, QStringLiteral("Wei Studio"),
-            QStringLiteral("未找到 mtg 编译器。请在仓库根目录放置 mtg.exe，或设置 WEI_MTG 环境变量。"));
-    }
+    // Silent configuration: a missing compiler is reported in the status bar,
+    // never through a modal dialog on startup.
+    m_compiler->configure(repoRoot);
+
+    m_debugger = new Debugger(this);
+
     loadSettings();
     createUi();
+    if (!m_savedGeometry.isEmpty()) restoreGeometry(m_savedGeometry);
     createActions();
     applyTheme();
-    refreshFiles();
-    refreshExamples();
 
     QString start;
     if (m_compiler->workspaceFiles().contains(QStringLiteral("hello.wei")))
@@ -97,150 +147,320 @@ MainWindow::MainWindow(const QString& repoRoot, QWidget* parent)
     if (start.isEmpty()) start = fromCore(wei::snippets().front().text);
     openDocument(QStringLiteral("hello.wei"), QStringLiteral("workspace"), start,
                  wei::Dialect::Wei27, nullptr);
-    setStatus(m_compiler->available() ? m_compiler->version() : QStringLiteral("编译器不可用"),
+
+    m_statusBar->setCompiler(m_compiler->version().section(QStringLiteral(" - "), 0, 0));
+    m_statusBar->setTarget(m_target);
+    setStatus(m_compiler->available() ? QStringLiteral("就绪") : QStringLiteral("编译器不可用"),
               !m_compiler->available());
+
+    qApp->installEventFilter(this);
+    updateWindowShape();
+
+    // Re-rasterise SVG icons when the window is moved to a monitor with a
+    // different scale factor. No animations are involved.
+    m_lastDpr = hidpi::dpr();
+    m_dprTimer = new QTimer(this);
+    m_dprTimer->setInterval(600);
+    connect(m_dprTimer, &QTimer::timeout, this, [this]() {
+        const qreal current = hidpi::dpr();
+        if (qAbs(current - m_lastDpr) > 0.01) {
+            m_lastDpr = current;
+            refreshIcons();
+        }
+    });
+    m_dprTimer->start();
 }
+
+QColor MainWindow::foreground() const {
+    return QColor(m_dark ? QStringLiteral("#d4d4d4") : QStringLiteral("#333333"));
+}
+QColor MainWindow::muted() const {
+    return QColor(m_dark ? QStringLiteral("#858585") : QStringLiteral("#6c6c6c"));
+}
+QColor MainWindow::accent() const { return QColor(QStringLiteral("#007acc")); }
 
 /* ---------------- UI construction ---------------- */
 
+QPushButton* MainWindow::addActivityButton(const QString& glyph, const QString& tooltip) {
+    auto* button = new QPushButton(glyph, m_activityBar);
+    button->setObjectName(QStringLiteral("ActivityButton"));
+    button->setCheckable(true);
+    button->setFixedSize(48, 44);
+    button->setToolTip(tooltip);
+    button->setCursor(Qt::PointingHandCursor);
+    qobject_cast<QVBoxLayout*>(m_activityBar->layout())->addWidget(button);
+    return button;
+}
+
 void MainWindow::createUi() {
-    setWindowTitle(QStringLiteral("Wei Studio · 维语言 IDE"));
-    resize(1280, 820);
+    setWindowTitle(QStringLiteral("BlockFlow 1.0.0 正式版 · Wei/MTG IDE"));
+    setWindowFlags(Qt::FramelessWindowHint | Qt::Window);
+    setAttribute(Qt::WA_TranslucentBackground, true);
+    resize(1320, 860);
+    setMinimumSize(900, 620);
 
-    auto* vertical = new QSplitter(Qt::Vertical, this);
-    setCentralWidget(vertical);
-    auto* horizontal = new QSplitter(Qt::Horizontal, vertical);
-    vertical->addWidget(horizontal);
+    m_central = new QWidget(this);
+    m_central->setObjectName(QStringLiteral("Central"));
+    setCentralWidget(m_central);
+    auto* outer = new QVBoxLayout(m_central);
+    outer->setContentsMargins(0, 0, 0, 0);
+    outer->setSpacing(0);
 
-    m_sideTabs = new QTabWidget(horizontal);
-    m_sideTabs->setMinimumWidth(200);
-    m_sideTabs->setMaximumWidth(360);
+    m_root = new QWidget(m_central);
+    m_root->setObjectName(QStringLiteral("RootCard"));
+    outer->addWidget(m_root);
+    auto* rootLayout = new QVBoxLayout(m_root);
+    rootLayout->setContentsMargins(0, 0, 0, 0);
+    rootLayout->setSpacing(0);
 
-    // Files page
-    auto* filesPage = new QWidget;
-    auto* filesLayout = new QVBoxLayout(filesPage);
-    filesLayout->setContentsMargins(6, 6, 6, 6);
-    filesLayout->setSpacing(4);
-    filesLayout->addWidget(new QLabel(QStringLiteral("工作区 .wei")));
-    m_fileList = new QListWidget;
-    filesLayout->addWidget(m_fileList, 1);
-    auto* fileHint = new QLabel(QStringLiteral("保存位置：ide/workspace/"));
-    fileHint->setWordWrap(true);
-    filesLayout->addWidget(fileHint);
-    m_sideTabs->addTab(filesPage, QStringLiteral("文件"));
+    // ---- title bar ----
+    m_titleBar = new TitleBar(m_root);
+    rootLayout->addWidget(m_titleBar);
 
-    // Examples page
-    auto* examplesPage = new QWidget;
-    auto* examplesLayout = new QVBoxLayout(examplesPage);
-    examplesLayout->setContentsMargins(6, 6, 6, 6);
-    examplesLayout->setSpacing(4);
-    m_exampleSearch = new QLineEdit;
+    // ---- top bar: VS Code style menu row + compact icon-only tools ----
+    auto* topBar = new QWidget(m_root);
+    topBar->setObjectName(QStringLiteral("TopBar"));
+    topBar->setFixedHeight(30);
+    auto* topLayout = new QHBoxLayout(topBar);
+    topLayout->setContentsMargins(6, 0, 8, 0);
+    topLayout->setSpacing(2);
+    m_menuBar = new QMenuBar(topBar);
+    m_menuBar->setObjectName(QStringLiteral("MainMenu"));
+    topLayout->addWidget(m_menuBar);
+    topLayout->addStretch(1);
+    rootLayout->addWidget(topBar);
+
+    // ---- main horizontal split: activity bar | side bar | editor ----
+    auto* mainSplit = new QSplitter(Qt::Horizontal, m_root);
+    mainSplit->setObjectName(QStringLiteral("MainSplit"));
+    rootLayout->addWidget(mainSplit, 1);
+
+    // Activity bar (icon only, no text beside the SVG).
+    m_activityBar = new QWidget(mainSplit);
+    m_activityBar->setObjectName(QStringLiteral("ActivityBar"));
+    m_activityBar->setFixedWidth(48);
+    auto* actLayout = new QVBoxLayout(m_activityBar);
+    actLayout->setContentsMargins(0, 4, 0, 0);
+    actLayout->setSpacing(2);
+    m_actExplorer = addActivityButton(QString(), QStringLiteral("资源管理器"));
+    m_actDebug = addActivityButton(QString(), QStringLiteral("运行和调试"));
+    m_actExplorer->setChecked(true);
+    actLayout->addStretch(1);
+    mainSplit->addWidget(m_activityBar);
+
+    // Side bar (stacked explorer / debug pages).
+    m_sideStack = new QStackedWidget(mainSplit);
+    m_sideStack->setObjectName(QStringLiteral("SideBar"));
+    m_sideStack->setMinimumWidth(200);
+
+    // -- Explorer page --
+    auto* explorer = new QWidget;
+    auto* ex = new QVBoxLayout(explorer);
+    ex->setContentsMargins(0, 0, 0, 0);
+    ex->setSpacing(0);
+
+    m_exampleSearch = new QLineEdit(explorer);
+    m_exampleSearch->setObjectName(QStringLiteral("SideSearch"));
     m_exampleSearch->setPlaceholderText(QStringLiteral("搜索示例…"));
-    examplesLayout->addWidget(m_exampleSearch);
-    m_exampleList = new QListWidget;
-    examplesLayout->addWidget(m_exampleList, 1);
-    m_exampleInfo = new QLabel(QStringLiteral("从示例库选择一个程序"));
+    ex->addWidget(m_exampleSearch);
+
+    auto* exHead = new QLabel(QStringLiteral("示例 · 双击打开"), explorer);
+    styleSection(exHead);
+    ex->addWidget(exHead);
+    m_exampleList = new QListWidget(explorer);
+    m_exampleList->setObjectName(QStringLiteral("SideList"));
+    ex->addWidget(m_exampleList, 3);
+
+    auto* fileHead = new QLabel(QStringLiteral("工作区 .wei"), explorer);
+    styleSection(fileHead);
+    ex->addWidget(fileHead);
+    m_fileList = new QListWidget(explorer);
+    m_fileList->setObjectName(QStringLiteral("SideList"));
+    ex->addWidget(m_fileList, 2);
+
+    auto* outlineHead = new QLabel(QStringLiteral("大纲"), explorer);
+    styleSection(outlineHead);
+    ex->addWidget(outlineHead);
+    m_outlineList = new QListWidget(explorer);
+    m_outlineList->setObjectName(QStringLiteral("SideList"));
+    ex->addWidget(m_outlineList, 2);
+
+    m_exampleInfo = new QLabel(QStringLiteral("从示例库选择一个程序"), explorer);
+    m_exampleInfo->setObjectName(QStringLiteral("Hint"));
     m_exampleInfo->setWordWrap(true);
-    m_exampleInfo->setMaximumHeight(110);
-    examplesLayout->addWidget(m_exampleInfo);
-    m_sideTabs->addTab(examplesPage, QStringLiteral("示例"));
+    m_exampleInfo->setMaximumHeight(90);
+    ex->addWidget(m_exampleInfo);
+    m_sideStack->addWidget(explorer);
 
-    // Outline page
-    auto* outlinePage = new QWidget;
-    auto* outlineLayout = new QVBoxLayout(outlinePage);
-    outlineLayout->setContentsMargins(6, 6, 6, 6);
-    outlineLayout->addWidget(new QLabel(QStringLiteral("模块 / 函数")));
-    m_outlineList = new QListWidget;
-    outlineLayout->addWidget(m_outlineList, 1);
-    m_sideTabs->addTab(outlinePage, QStringLiteral("大纲"));
+    // -- Debug page --
+    auto* debugPage = new QWidget;
+    auto* dbg = new QVBoxLayout(debugPage);
+    dbg->setContentsMargins(0, 0, 0, 0);
+    dbg->setSpacing(0);
 
-    // Editor tabs
-    auto* editorPage = new QWidget;
-    auto* editorLayout = new QVBoxLayout(editorPage);
-    editorLayout->setContentsMargins(0, 0, 0, 0);
-    m_editorTabs = new QTabWidget;
+    auto* dbgBar = new QWidget(debugPage);
+    dbgBar->setObjectName(QStringLiteral("DebugToolbar"));
+    auto* dbgBarLayout = new QHBoxLayout(dbgBar);
+    dbgBarLayout->setContentsMargins(4, 4, 4, 4);
+    dbgBarLayout->setSpacing(2);
+    auto makeDbgButton = [dbgBar](const QString& glyph, const QString& tip) {
+        auto* b = new QPushButton(glyph, dbgBar);
+        b->setObjectName(QStringLiteral("DebugButton"));
+        b->setFixedSize(28, 26);
+        b->setToolTip(tip);
+        b->setCursor(Qt::PointingHandCursor);
+        return b;
+    };
+    m_dbgContinue = makeDbgButton(QStringLiteral("▶"), QStringLiteral("启动 / 继续 (F6)"));
+    m_dbgStepOver = makeDbgButton(QStringLiteral("⤼"), QStringLiteral("单步跳过 (F10)"));
+    m_dbgStepInto = makeDbgButton(QStringLiteral("↓"), QStringLiteral("单步进入 (F11)"));
+    m_dbgStepOut = makeDbgButton(QStringLiteral("↑"), QStringLiteral("单步跳出 (Shift+F11)"));
+    m_dbgStop = makeDbgButton(QStringLiteral("■"), QStringLiteral("停止 (Shift+F5)"));
+    dbgBarLayout->addWidget(m_dbgContinue);
+    dbgBarLayout->addWidget(m_dbgStepOver);
+    dbgBarLayout->addWidget(m_dbgStepInto);
+    dbgBarLayout->addWidget(m_dbgStepOut);
+    dbgBarLayout->addWidget(m_dbgStop);
+    dbgBarLayout->addStretch(1);
+    dbg->addWidget(dbgBar);
+
+    auto* varsHead = new QLabel(QStringLiteral("变量"), debugPage);
+    styleSection(varsHead);
+    dbg->addWidget(varsHead);
+    m_debugVars = new QTreeWidget(debugPage);
+    m_debugVars->setObjectName(QStringLiteral("SideList"));
+    m_debugVars->setHeaderLabels({ QStringLiteral("名称"), QStringLiteral("值") });
+    m_debugVars->setRootIsDecorated(false);
+    m_debugVars->setAlternatingRowColors(false);
+    dbg->addWidget(m_debugVars, 3);
+
+    auto* stackHead = new QLabel(QStringLiteral("调用堆栈"), debugPage);
+    styleSection(stackHead);
+    dbg->addWidget(stackHead);
+    m_debugStack = new QListWidget(debugPage);
+    m_debugStack->setObjectName(QStringLiteral("SideList"));
+    dbg->addWidget(m_debugStack, 2);
+
+    auto* bpHead = new QLabel(QStringLiteral("断点"), debugPage);
+    styleSection(bpHead);
+    dbg->addWidget(bpHead);
+    m_debugBreakpoints = new QListWidget(debugPage);
+    m_debugBreakpoints->setObjectName(QStringLiteral("SideList"));
+    dbg->addWidget(m_debugBreakpoints, 2);
+    m_sideStack->addWidget(debugPage);
+    mainSplit->addWidget(m_sideStack);
+
+    // -- Editor area --
+    auto* editorHost = new QWidget(mainSplit);
+    editorHost->setObjectName(QStringLiteral("EditorHost"));
+    auto* editorHostLayout = new QVBoxLayout(editorHost);
+    editorHostLayout->setContentsMargins(0, 0, 0, 0);
+    editorHostLayout->setSpacing(0);
+
+    auto* editorVertical = new QSplitter(Qt::Vertical, editorHost);
+    editorVertical->setObjectName(QStringLiteral("EditorVertical"));
+    editorHostLayout->addWidget(editorVertical, 1);
+
+    auto* editorTop = new QWidget(editorVertical);
+    auto* editorTopLayout = new QVBoxLayout(editorTop);
+    editorTopLayout->setContentsMargins(0, 0, 0, 0);
+    editorTopLayout->setSpacing(0);
+
+    m_breadcrumb = new QLabel(QStringLiteral("hello.wei"), editorTop);
+    m_breadcrumb->setObjectName(QStringLiteral("Breadcrumb"));
+    m_breadcrumb->setFixedHeight(22);
+    editorTopLayout->addWidget(m_breadcrumb);
+
+    m_editorTabs = new QTabWidget(editorTop);
+    m_editorTabs->setObjectName(QStringLiteral("EditorTabs"));
     m_editorTabs->setTabsClosable(true);
     m_editorTabs->setMovable(true);
-    editorLayout->addWidget(m_editorTabs);
+    m_editorTabs->setDocumentMode(true);
+    m_editorTabs->setIconSize(QSize(13, 13));
+    editorTopLayout->addWidget(m_editorTabs, 1);
+    editorVertical->addWidget(editorTop);
 
-    horizontal->addWidget(m_sideTabs);
-    horizontal->addWidget(editorPage);
-    horizontal->setStretchFactor(0, 0);
-    horizontal->setStretchFactor(1, 1);
-    horizontal->setSizes({ 250, 1000 });
+    // -- Panel --
+    m_panelTabs = new QTabWidget(editorVertical);
+    m_panelTabs->setObjectName(QStringLiteral("Panel"));
+    m_panelTabs->setDocumentMode(true);
+    m_panelTabs->setIconSize(QSize(13, 13));
 
-    m_bottomTabs = new QTabWidget(vertical);
-    vertical->addWidget(m_bottomTabs);
-    vertical->setStretchFactor(0, 4);
-    vertical->setStretchFactor(1, 1);
-    vertical->setSizes({ 560, 220 });
+    // Problems
+    m_problemList = new QListWidget;
+    m_problemList->setObjectName(QStringLiteral("SideList"));
+    m_panelTabs->addTab(m_problemList, QStringLiteral("问题"));
 
-    // Output page
+    // Output
     auto* outPage = new QWidget;
     auto* outLayout = new QVBoxLayout(outPage);
-    outLayout->setContentsMargins(4, 4, 4, 4);
+    outLayout->setContentsMargins(6, 6, 6, 6);
     outLayout->setSpacing(3);
     m_runMeta = new QLabel(QStringLiteral("尚未运行程序。按 F5 编译并运行。"));
+    m_runMeta->setObjectName(QStringLiteral("Hint"));
     outLayout->addWidget(m_runMeta);
     m_outputView = makeLog(outPage);
     outLayout->addWidget(m_outputView, 1);
     auto* stdinRow = new QWidget;
     auto* stdinLayout = new QHBoxLayout(stdinRow);
     stdinLayout->setContentsMargins(0, 0, 0, 0);
-    stdinLayout->addWidget(new QLabel(QStringLiteral("标准输入 stdin")));
+    stdinLayout->addWidget(new QLabel(QStringLiteral("stdin")));
     m_stdinEdit = new QLineEdit;
-    m_stdinEdit->setPlaceholderText(QStringLiteral("运行程序时传入，例如 41；留空则不传"));
+    m_stdinEdit->setPlaceholderText(QStringLiteral("运行程序时传入，留空则不传"));
     stdinLayout->addWidget(m_stdinEdit, 1);
     outLayout->addWidget(stdinRow);
-    m_bottomTabs->addTab(outPage, QStringLiteral("程序输出"));
+    m_panelTabs->addTab(outPage, QStringLiteral("输出"));
 
-    // Build log page
+    // Build log
     auto* buildPage = new QWidget;
     auto* buildLayout = new QVBoxLayout(buildPage);
-    buildLayout->setContentsMargins(4, 4, 4, 4);
+    buildLayout->setContentsMargins(6, 6, 6, 6);
     m_commandLabel = new QLabel(QStringLiteral("尚未编译。"));
+    m_commandLabel->setObjectName(QStringLiteral("Hint"));
     buildLayout->addWidget(m_commandLabel);
     m_buildLog = makeLog(buildPage);
     buildLayout->addWidget(m_buildLog, 1);
-    m_bottomTabs->addTab(buildPage, QStringLiteral("编译日志"));
+    m_panelTabs->addTab(buildPage, QStringLiteral("编译日志"));
 
-    // Problems page
-    m_problemList = new QListWidget;
-    m_bottomTabs->addTab(m_problemList, QStringLiteral("问题"));
+    // Debug console
+    m_debugConsole = makeLog(m_panelTabs);
+    m_panelTabs->addTab(m_debugConsole, QStringLiteral("调试控制台"));
 
-    // Normalized source page
+    // Normalized source
     auto* normPage = new QWidget;
     auto* normLayout = new QVBoxLayout(normPage);
-    normLayout->setContentsMargins(4, 4, 4, 4);
-    auto* normNote = new QLabel(QStringLiteral("-emit-norm：方言改写后的 wei27 源码（中文/文言会生成）"));
+    normLayout->setContentsMargins(6, 6, 6, 6);
+    auto* normNote = new QLabel(QStringLiteral("-emit-norm：方言改写后的 wei27 源码"));
+    normNote->setObjectName(QStringLiteral("Hint"));
     normLayout->addWidget(normNote);
     m_normView = makeLog(normPage);
     normLayout->addWidget(m_normView, 1);
-    m_bottomTabs->addTab(normPage, QStringLiteral("规范化源码"));
+    m_panelTabs->addTab(normPage, QStringLiteral("规范化源码"));
 
     // Error code manual
     auto* codesSplitter = new QSplitter(Qt::Horizontal);
     m_codeList = new QListWidget;
+    m_codeList->setObjectName(QStringLiteral("SideList"));
     m_codeList->setMinimumWidth(190);
-    m_codeList->setMaximumWidth(320);
+    m_codeList->setMaximumWidth(330);
     codesSplitter->addWidget(m_codeList);
     m_explainView = makeLog(codesSplitter);
     m_explainView->setLineWrapMode(QTextEdit::WidgetWidth);
     codesSplitter->addWidget(m_explainView);
-    codesSplitter->setSizes({ 220, 700 });
-    m_bottomTabs->addTab(codesSplitter, QStringLiteral("错误码手册"));
+    codesSplitter->setSizes({ 230, 700 });
+    m_panelTabs->addTab(codesSplitter, QStringLiteral("错误码手册"));
 
-    // Pipeline page
-    m_pipelineView = makeLog(m_bottomTabs);
+    // Pipeline (text only; no decorative artwork)
+    m_pipelineView = makeLog(m_panelTabs);
     m_pipelineView->setLineWrapMode(QTextEdit::WidgetWidth);
     m_pipelineView->setPlainText(m_compiler->pipeline());
-    m_bottomTabs->addTab(m_pipelineView, QStringLiteral("编译流程"));
+    m_panelTabs->addTab(m_pipelineView, QStringLiteral("编译流程"));
 
-    // Help page
-    m_helpView = new QTextEdit;
+    // Help
+    m_helpView = new QTextEdit(m_panelTabs);
     m_helpView->setReadOnly(true);
     m_helpView->setHtml(QString::fromUtf8(kHelpHtml));
-    m_bottomTabs->addTab(m_helpView, QStringLiteral("帮助"));
+    m_panelTabs->addTab(m_helpView, QStringLiteral("帮助"));
 
     for (const CodeEntry& c : m_compiler->codes()) {
         auto* item = new QListWidgetItem(c.code + QStringLiteral("  ") + c.zh);
@@ -248,12 +468,22 @@ void MainWindow::createUi() {
         m_codeList->addItem(item);
     }
 
-    m_statusLabel = new QLabel;
-    m_posLabel = new QLabel(QStringLiteral("行 1, 列 1"));
-    statusBar()->addWidget(m_statusLabel);
-    statusBar()->addPermanentWidget(new QLabel(QStringLiteral("UTF-8")));
-    statusBar()->addPermanentWidget(m_posLabel);
+    editorVertical->addWidget(m_panelTabs);
+    editorVertical->setStretchFactor(0, 4);
+    editorVertical->setStretchFactor(1, 1);
+    editorVertical->setSizes({ 580, 220 });
 
+    mainSplit->addWidget(editorHost);
+    mainSplit->setStretchFactor(0, 0);
+    mainSplit->setStretchFactor(1, 0);
+    mainSplit->setStretchFactor(2, 1);
+    mainSplit->setSizes({ 48, 250, 1022 });
+
+    // ---- status bar ----
+    m_statusBar = new StatusBar(m_root);
+    rootLayout->addWidget(m_statusBar);
+
+    // ---- connections ----
     connect(m_editorTabs, &QTabWidget::currentChanged, this, &MainWindow::onTabChanged);
     connect(m_editorTabs, &QTabWidget::tabCloseRequested, this, &MainWindow::onTabClose);
     connect(m_exampleList, &QListWidget::itemDoubleClicked, this, &MainWindow::onExampleActivated);
@@ -263,144 +493,315 @@ void MainWindow::createUi() {
     connect(m_codeList, &QListWidget::itemClicked, this, &MainWindow::onCodeActivated);
     connect(m_exampleSearch, &QLineEdit::textChanged, this, &MainWindow::onExampleSearch);
     connect(m_compiler, &Compiler::buildFinished, this, &MainWindow::onBuildFinished);
+
+    connect(m_titleBar, &TitleBar::minimizeRequested, this, &QWidget::showMinimized);
+    connect(m_titleBar, &TitleBar::maximizeRequested, this, &MainWindow::toggleMaximized);
+    connect(m_titleBar, &TitleBar::closeRequested, this, &QWidget::close);
+
+    connect(m_actExplorer, &QPushButton::clicked, this, [this]() { showActivity(ExplorerPage); });
+    connect(m_actDebug, &QPushButton::clicked, this, [this]() { showActivity(DebugPage); });
+
+    connect(m_dbgContinue, &QPushButton::clicked, this, &MainWindow::debugStart);
+    connect(m_dbgStepOver, &QPushButton::clicked, this, &MainWindow::debugStepOver);
+    connect(m_dbgStepInto, &QPushButton::clicked, this, &MainWindow::debugStepInto);
+    connect(m_dbgStepOut, &QPushButton::clicked, this, &MainWindow::debugStepOut);
+    connect(m_dbgStop, &QPushButton::clicked, this, &MainWindow::debugStop);
+
+    connect(m_debugger, &Debugger::lineChanged, this, &MainWindow::onDebugLine);
+    connect(m_debugger, &Debugger::stateChanged, this, &MainWindow::onDebugState);
+    connect(m_debugger, &Debugger::output, this, &MainWindow::onDebugOutput);
+    connect(m_debugger, &Debugger::updated, this, &MainWindow::onDebugUpdated);
+
+    m_dbgStop->setEnabled(false);
 }
 
 void MainWindow::createActions() {
-    auto* aNew = new QAction(QStringLiteral("＋ 新建"), this);
-    aNew->setShortcut(QKeySequence::New);
-    connect(aNew, &QAction::triggered, this, &MainWindow::newFile);
+    m_menu = m_titleBar->menu();
+    m_menu->setTitle(QStringLiteral("主菜单"));
 
-    auto* aOpen = new QAction(QStringLiteral("打开"), this);
-    aOpen->setShortcut(QKeySequence::Open);
-    connect(aOpen, &QAction::triggered, this, &MainWindow::openFile);
+    auto addAction = [this](QMenu* menu, const QString& text,
+                            const QKeySequence& shortcut,
+                            const char* slot) -> QAction* {
+        QAction* a = new QAction(text, this);
+        if (!shortcut.isEmpty()) a->setShortcut(shortcut);
+        menu->addAction(a);
+        if (slot) connect(a, SIGNAL(triggered(bool)), this, slot);
+        if (m_menu) m_menu->addAction(a);
+        return a;
+    };
 
-    auto* aSave = new QAction(QStringLiteral("保存"), this);
-    aSave->setShortcut(QKeySequence::Save);
-    connect(aSave, &QAction::triggered, this, &MainWindow::saveFile);
-
-    auto* aRun = new QAction(QStringLiteral("▶ 编译并运行"), this);
-    aRun->setShortcut(QKeySequence(Qt::Key_F5));
-    connect(aRun, &QAction::triggered, this, &MainWindow::buildRun);
-
-    auto* aBuild = new QAction(QStringLiteral("编译"), this);
-    aBuild->setShortcut(QKeySequence(QStringLiteral("Ctrl+B")));
-    connect(aBuild, &QAction::triggered, this, &MainWindow::buildOnly);
-
-    auto* aRunOnly = new QAction(QStringLiteral("运行"), this);
-    aRunOnly->setShortcut(QKeySequence(QStringLiteral("Ctrl+F5")));
-    connect(aRunOnly, &QAction::triggered, this, &MainWindow::runOnly);
-
-    auto* aVerify = new QAction(QStringLiteral("校验示例"), this);
-    aVerify->setShortcut(QKeySequence(QStringLiteral("Ctrl+Shift+V")));
-    connect(aVerify, &QAction::triggered, this, &MainWindow::verify);
-
-    auto* aOptions = new QAction(QStringLiteral("⚙ 编译选项"), this);
-    connect(aOptions, &QAction::triggered, this, &MainWindow::onOptions);
-
-    m_themeAction = new QAction(QStringLiteral("◐ 切换主题"), this);
-    connect(m_themeAction, &QAction::triggered, this, &MainWindow::toggleTheme);
-
-    auto* aHelp = new QAction(QStringLiteral("帮助"), this);
-    connect(aHelp, &QAction::triggered, this, &MainWindow::showHelp);
-
-    auto* aAbout = new QAction(QStringLiteral("关于"), this);
-    connect(aAbout, &QAction::triggered, this, &MainWindow::about);
-
-    auto* aExit = new QAction(QStringLiteral("退出"), this);
+    // File menu
+    QMenu* fileMenu = m_menuBar->addMenu(QStringLiteral("文件"));
+    addAction(fileMenu, QStringLiteral("新建"), QKeySequence::New, SLOT(newFile()));
+    addAction(fileMenu, QStringLiteral("打开…"), QKeySequence::Open, SLOT(openFile()));
+    addAction(fileMenu, QStringLiteral("保存"), QKeySequence::Save, SLOT(saveFile()));
+    fileMenu->addSeparator();
+    QAction* aExit = addAction(fileMenu, QStringLiteral("退出"), QKeySequence(), nullptr);
     connect(aExit, &QAction::triggered, this, &QWidget::close);
 
-    auto* fileMenu = menuBar()->addMenu(QStringLiteral("文件(&F)"));
-    fileMenu->addAction(aNew); fileMenu->addAction(aOpen); fileMenu->addAction(aSave);
-    fileMenu->addSeparator(); fileMenu->addAction(aExit);
-    auto* buildMenu = menuBar()->addMenu(QStringLiteral("构建(&B)"));
-    buildMenu->addAction(aRun); buildMenu->addAction(aBuild); buildMenu->addAction(aRunOnly);
-    buildMenu->addAction(aVerify); buildMenu->addSeparator(); buildMenu->addAction(aOptions);
-    auto* viewMenu = menuBar()->addMenu(QStringLiteral("视图(&V)"));
-    viewMenu->addAction(m_themeAction);
-    auto* helpMenu = menuBar()->addMenu(QStringLiteral("帮助(&H)"));
-    helpMenu->addAction(aHelp); helpMenu->addAction(aAbout);
+    // Edit menu
+    QMenu* editMenu = m_menuBar->addMenu(QStringLiteral("编辑"));
+    QAction* aFind = addAction(editMenu, QStringLiteral("查找示例"), QKeySequence::Find, nullptr);
+    connect(aFind, &QAction::triggered, this, [this]() {
+        showActivity(ExplorerPage);
+        m_exampleSearch->setFocus();
+        m_exampleSearch->selectAll();
+    });
 
-    auto* toolbar = addToolBar(QStringLiteral("主工具栏"));
-    toolbar->setMovable(false);
-    m_dialectBox = new QComboBox;
-    m_dialectBox->addItems({ QStringLiteral("Wei 27"), QStringLiteral("中文"), QStringLiteral("文言") });
-    toolbar->addWidget(new QLabel(QStringLiteral("方言 ")));
-    toolbar->addWidget(m_dialectBox);
-    toolbar->addSeparator();
-    toolbar->addAction(aNew); toolbar->addAction(aOpen); toolbar->addAction(aSave);
-    toolbar->addSeparator();
-    toolbar->addAction(aRun); toolbar->addAction(aBuild); toolbar->addAction(aRunOnly);
-    toolbar->addAction(aVerify);
-    toolbar->addSeparator();
-    toolbar->addAction(aOptions); toolbar->addAction(m_themeAction);
-    connect(m_dialectBox, QOverload<int>::of(&QComboBox::currentIndexChanged),
-            this, &MainWindow::onDialectChanged);
-}
+    // View menu
+    QMenu* viewMenu = m_menuBar->addMenu(QStringLiteral("查看"));
+    QAction* aExplorer = addAction(viewMenu, QStringLiteral("资源管理器"), QKeySequence(), nullptr);
+    connect(aExplorer, &QAction::triggered, this, [this]() { showActivity(ExplorerPage); });
+    QAction* aDebugView = addAction(viewMenu, QStringLiteral("运行和调试"), QKeySequence(), nullptr);
+    connect(aDebugView, &QAction::triggered, this, [this]() { showActivity(DebugPage); });
+    viewMenu->addSeparator();
+    addAction(viewMenu, QStringLiteral("切换深色 / 浅色主题"), QKeySequence(), SLOT(toggleTheme()));
 
-/* ---------------- theme / settings ---------------- */
+    // Run menu
+    QMenu* runMenu = m_menuBar->addMenu(QStringLiteral("运行"));
+    addAction(runMenu, QStringLiteral("编译并运行"), QKeySequence(Qt::Key_F5), SLOT(buildRun()));
+    addAction(runMenu, QStringLiteral("仅编译"), QKeySequence(QStringLiteral("Ctrl+B")), SLOT(buildOnly()));
+    addAction(runMenu, QStringLiteral("运行已生成程序"), QKeySequence(QStringLiteral("Ctrl+F5")), SLOT(runOnly()));
+    addAction(runMenu, QStringLiteral("校验示例"), QKeySequence(QStringLiteral("Ctrl+Shift+V")), SLOT(verify()));
 
-void MainWindow::applyTheme() {
-    const QString light = QString::fromUtf8(R"CSS(
-QWidget { background: #f2f4f9; color: #1c2333; }
-QToolBar, QMenuBar { background: #ffffff; border-bottom: 1px solid #e3e7f0; spacing: 4px; }
-QToolBar::separator { background: #e3e7f0; width: 1px; margin: 4px 6px; }
-QToolButton { padding: 4px 9px; border: 1px solid #e3e7f0; border-radius: 6px; background: #ffffff; }
-QToolButton:hover { border-color: #5b57d6; color: #5b57d6; }
-QTabWidget::pane { border: 1px solid #e3e7f0; background: #ffffff; }
-QTabBar::tab { background: #f8f9fd; border: 1px solid #e3e7f0; padding: 5px 12px; }
-QTabBar::tab:selected { background: #ffffff; border-bottom: 2px solid #5b57d6; color: #5b57d6; }
-QListWidget, QTextEdit, QLineEdit, QComboBox, QPlainTextEdit { background: #ffffff; border: 1px solid #e3e7f0; }
-QListWidget::item:selected, QListView::item:selected { background: #eeecff; color: #5b57d6; }
-QStatusBar { background: #f8f9fd; border-top: 1px solid #e3e7f0; }
-QLabel { background: transparent; }
-QSplitter::handle { background: #e3e7f0; }
-)CSS");
-    const QString dark = QString::fromUtf8(R"CSS(
-QWidget { background: #141821; color: #e4e9f4; }
-QToolBar, QMenuBar { background: #1b202b; border-bottom: 1px solid #2c3444; spacing: 4px; }
-QToolBar::separator { background: #2c3444; width: 1px; margin: 4px 6px; }
-QToolButton { padding: 4px 9px; border: 1px solid #2c3444; border-radius: 6px; background: #202633; }
-QToolButton:hover { border-color: #8b85ff; color: #8b85ff; }
-QTabWidget::pane { border: 1px solid #2c3444; background: #171c26; }
-QTabBar::tab { background: #202633; border: 1px solid #2c3444; padding: 5px 12px; }
-QTabBar::tab:selected { background: #171c26; border-bottom: 2px solid #8b85ff; color: #8b85ff; }
-QListWidget, QTextEdit, QLineEdit, QComboBox, QPlainTextEdit { background: #171c26; border: 1px solid #2c3444; color: #e4e9f4; }
-QListWidget::item:selected, QListView::item:selected { background: #2e2b52; color: #b39aff; }
-QStatusBar { background: #1b202b; border-top: 1px solid #2c3444; }
-QLabel { background: transparent; }
-QSplitter::handle { background: #2c3444; }
-)CSS");
-    qApp->setStyleSheet(m_dark ? dark : light);
-    for (auto it = m_tabs.constBegin(); it != m_tabs.constEnd(); ++it) {
-        auto* e = qobject_cast<CodeEditor*>(it.key());
-        if (!e) continue;
-        QPalette pal = e->palette();
-        pal.setColor(QPalette::Base, QColor(m_dark ? "#171c26" : "#ffffff"));
-        pal.setColor(QPalette::Text, QColor(m_dark ? "#e4e9f4" : "#1c2333"));
-        e->setPalette(pal);
-        e->setDark(m_dark);
+    // Debug menu
+    QMenu* debugMenu = m_menuBar->addMenu(QStringLiteral("调试"));
+    addAction(debugMenu, QStringLiteral("启动 / 继续"), QKeySequence(Qt::Key_F6), SLOT(debugStart()));
+    addAction(debugMenu, QStringLiteral("单步跳过"), QKeySequence(Qt::Key_F10), SLOT(debugStepOver()));
+    addAction(debugMenu, QStringLiteral("单步进入"), QKeySequence(Qt::Key_F11), SLOT(debugStepInto()));
+    addAction(debugMenu, QStringLiteral("单步跳出"), QKeySequence(QStringLiteral("Shift+F11")), SLOT(debugStepOut()));
+    addAction(debugMenu, QStringLiteral("停止"), QKeySequence(QStringLiteral("Shift+F5")), SLOT(debugStop()));
+
+    // Help menu
+    QMenu* helpMenu = m_menuBar->addMenu(QStringLiteral("帮助"));
+    addAction(helpMenu, QStringLiteral("帮助文档"), QKeySequence(), SLOT(showHelp()));
+    addAction(helpMenu, QStringLiteral("关于"), QKeySequence(), SLOT(about()));
+
+    // Compact, icon-only tool buttons in the top bar.
+    auto* topBar = m_root->findChild<QWidget*>(QStringLiteral("TopBar"));
+    auto* topLayout = topBar ? qobject_cast<QHBoxLayout*>(topBar->layout()) : nullptr;
+    if (topLayout) {
+        auto addTool = [this, topLayout](const QString& tip, SvgIcons::Id id,
+                                         bool primary, const char* slot) {
+            auto* a = new QAction(tip, this);
+            a->setProperty("svgId", static_cast<int>(id));
+            if (slot) connect(a, SIGNAL(triggered(bool)), this, slot);
+            auto* b = new QToolButton;
+            b->setObjectName(primary ? QStringLiteral("PrimaryTool") : QStringLiteral("TopTool"));
+            b->setDefaultAction(a);
+            b->setIcon(SvgIcons::icon(id, QColor(primary ? QStringLiteral("#ffffff")
+                                                         : QStringLiteral("#cccccc")), 14));
+            b->setIconSize(QSize(14, 14));
+            b->setToolTip(tip);
+            b->setAutoRaise(true);
+            b->setCursor(Qt::PointingHandCursor);
+            topLayout->addWidget(b);
+        };
+        addTool(QStringLiteral("新建"), SvgIcons::Id::New, false, SLOT(newFile()));
+        addTool(QStringLiteral("打开"), SvgIcons::Id::Open, false, SLOT(openFile()));
+        addTool(QStringLiteral("保存"), SvgIcons::Id::Save, false, SLOT(saveFile()));
+        addTool(QStringLiteral("编译并运行 (F5)"), SvgIcons::Id::Play, true, SLOT(buildRun()));
+        addTool(QStringLiteral("仅编译 (Ctrl+B)"), SvgIcons::Id::Build, false, SLOT(buildOnly()));
+        addTool(QStringLiteral("运行 (Ctrl+F5)"), SvgIcons::Id::Run, false, SLOT(runOnly()));
+        addTool(QStringLiteral("校验示例"), SvgIcons::Id::Verify, false, SLOT(verify()));
+        addTool(QStringLiteral("编译选项"), SvgIcons::Id::Settings, false, SLOT(onOptions()));
+        addTool(QStringLiteral("切换主题"), SvgIcons::Id::Theme, false, SLOT(toggleTheme()));
+    }
+
+    // Dialect selector: place it at the far right of the top bar.
+    if (topLayout) {
+        m_dialectBox = new QComboBox;
+        m_dialectBox->addItems({ QStringLiteral("Wei 27"), QStringLiteral("中文"), QStringLiteral("文言") });
+        m_dialectBox->setToolTip(QStringLiteral("方言"));
+        topLayout->addWidget(m_dialectBox);
+        connect(m_dialectBox, QOverload<int>::of(&QComboBox::currentIndexChanged),
+                this, &MainWindow::onDialectChanged);
     }
 }
 
-void MainWindow::loadSettings() {
-    QSettings settings(QStringLiteral("WeiFoundation"), QStringLiteral("WeiStudio"));
-    m_dark = settings.value(QStringLiteral("dark"), false).toBool();
-    m_target = settings.value(QStringLiteral("target"), QStringLiteral("win64")).toString();
-    m_checkFlag = settings.value(QStringLiteral("check"), QString()).toString();
-    m_flags = settings.value(QStringLiteral("flags"), QStringList{ QStringLiteral("--verbose") }).toStringList();
-    m_fontSize = settings.value(QStringLiteral("fontSize"), 12).toInt();
-    const QByteArray geo = settings.value(QStringLiteral("geometry")).toByteArray();
-    if (!geo.isEmpty()) restoreGeometry(geo);
+/* ---------------- theme ---------------- */
+
+void MainWindow::applyTheme() {
+    const QString light = QString::fromUtf8(R"CSS(
+QWidget#Central { background: transparent; }
+QWidget#RootCard { background: #ffffff; }
+QWidget#RootCardMax { background: #ffffff; }
+QWidget#TopBar { background: #dddddd; border-bottom: 1px solid #c6c6c6; }
+QMenuBar#MainMenu { background: transparent; color: #333333; border: 0; }
+QMenuBar#MainMenu::item { padding: 4px 9px; }
+QMenuBar#MainMenu::item:selected { background: #c9c9c9; }
+QWidget#ActivityBar { background: #e8e8e8; border-right: 1px solid #d0d0d0; }
+QWidget#SideBar { background: #f3f3f3; border-right: 1px solid #dcdcdc; }
+QWidget#EditorHost { background: #ffffff; }
+QWidget#DebugToolbar { background: #f3f3f3; border-bottom: 1px solid #e0e0e0; }
+QLabel#Breadcrumb { background: #ffffff; color: #6c6c6c; padding-left: 10px; font-size: 12px; border-bottom: 1px solid #ececec; }
+QLabel#SectionHead { color: #6c6c6c; font-size: 11px; font-weight: bold; padding: 6px 8px 3px 10px; }
+QLabel#Hint { color: #8b8b8b; font-size: 11px; }
+QPushButton#ActivityButton { border: 0; border-left: 2px solid transparent; background: transparent; color: #6c6c6c; }
+QPushButton#ActivityButton:checked { background: #ffffff; border-left: 2px solid #007acc; }
+QPushButton#ActivityButton:hover { background: #eeeeee; }
+QPushButton#DebugButton { border: 1px solid transparent; border-radius: 3px; background: transparent; color: #424242; font-size: 13px; }
+QPushButton#DebugButton:hover { background: #e4e4e4; }
+QPushButton#DebugButton:disabled { color: #bcbcbc; }
+QToolButton#TopTool { border: 1px solid transparent; border-radius: 3px; padding: 3px; background: transparent; }
+QToolButton#TopTool:hover { background: #c9c9c9; }
+QToolButton#PrimaryTool { border: 1px solid transparent; border-radius: 3px; padding: 3px; background: #007acc; }
+QToolButton#PrimaryTool:hover { background: #1f8fd2; }
+QComboBox { border: 1px solid #c6c6c6; border-radius: 2px; padding: 2px 6px; background: #ffffff; color: #333333; min-width: 88px; }
+QLineEdit#SideSearch { border: 1px solid #d0d0d0; border-radius: 2px; padding: 4px 7px; margin: 5px 6px; background: #ffffff; color: #333333; }
+QLineEdit { border: 1px solid #d0d0d0; border-radius: 2px; padding: 3px 6px; background: #ffffff; color: #333333; }
+QTabWidget::pane { border: 0; background: #ffffff; }
+QTabBar::tab { background: #ececec; color: #6c6c6c; border: 0; padding: 5px 11px; font-size: 12px; }
+QTabBar::tab:selected { background: #ffffff; color: #333333; }
+QTabBar::tab:hover:!selected { background: #e2e2e2; }
+QWidget#Panel QTabBar::tab { padding: 3px 10px; }
+QListWidget, QTreeWidget { border: 0; background: transparent; color: #333333; font-size: 12px; }
+QListWidget::item, QTreeWidget::item { padding: 2px 6px; border: 0; }
+QListWidget::item:selected, QTreeWidget::item:selected { background: #cde6f7; color: #333333; }
+QHeaderView::section { background: #f3f3f3; color: #6c6c6c; border: 0; padding: 3px 6px; font-size: 11px; }
+QTextEdit, QPlainTextEdit { background: #ffffff; color: #333333; border: 0; font-size: 12px; }
+QSplitter::handle { background: #dcdcdc; }
+QSplitter::handle:horizontal { width: 2px; }
+QSplitter::handle:vertical { height: 2px; }
+QScrollBar:vertical, QScrollBar:horizontal { background: transparent; border: 0; }
+QScrollBar:vertical { width: 10px; }
+QScrollBar:horizontal { height: 10px; }
+QScrollBar::handle { background: #c9c9c9; border-radius: 5px; min-height: 24px; min-width: 24px; }
+QScrollBar::handle:hover { background: #adadad; }
+QScrollBar::add-line, QScrollBar::sub-line { width: 0; height: 0; }
+QMenu { background: #ffffff; border: 1px solid #c6c6c6; padding: 4px; color: #333333; }
+QMenu::item { padding: 5px 24px; }
+QMenu::item:selected { background: #cde6f7; }
+)CSS");
+
+    const QString dark = QString::fromUtf8(R"CSS(
+QWidget#Central { background: transparent; }
+QWidget#RootCard { background: #1e1e1e; }
+QWidget#RootCardMax { background: #1e1e1e; }
+QWidget#TopBar { background: #3c3c3c; border-bottom: 1px solid #2b2b2b; }
+QMenuBar#MainMenu { background: transparent; color: #cccccc; border: 0; }
+QMenuBar#MainMenu::item { padding: 4px 9px; }
+QMenuBar#MainMenu::item:selected { background: #505050; }
+QWidget#ActivityBar { background: #333333; border-right: 1px solid #2b2b2b; }
+QWidget#SideBar { background: #252526; border-right: 1px solid #2b2b2b; }
+QWidget#EditorHost { background: #1e1e1e; }
+QWidget#DebugToolbar { background: #252526; border-bottom: 1px solid #2b2b2b; }
+QLabel#Breadcrumb { background: #1e1e1e; color: #9d9d9d; padding-left: 10px; font-size: 12px; border-bottom: 1px solid #2b2b2b; }
+QLabel#SectionHead { color: #9d9d9d; font-size: 11px; font-weight: bold; padding: 6px 8px 3px 10px; }
+QLabel#Hint { color: #7d7d7d; font-size: 11px; }
+QPushButton#ActivityButton { border: 0; border-left: 2px solid transparent; background: transparent; color: #858585; }
+QPushButton#ActivityButton:checked { background: #252526; border-left: 2px solid #007acc; color: #d4d4d4; }
+QPushButton#ActivityButton:hover { background: #2a2d2e; color: #c5c5c5; }
+QPushButton#DebugButton { border: 1px solid transparent; border-radius: 3px; background: transparent; color: #c5c5c5; font-size: 13px; }
+QPushButton#DebugButton:hover { background: #3c3c3c; }
+QPushButton#DebugButton:disabled { color: #5a5a5a; }
+QToolButton#TopTool { border: 1px solid transparent; border-radius: 3px; padding: 3px; background: transparent; }
+QToolButton#TopTool:hover { background: #505050; }
+QToolButton#PrimaryTool { border: 1px solid transparent; border-radius: 3px; padding: 3px; background: #0e639c; }
+QToolButton#PrimaryTool:hover { background: #1177bb; }
+QComboBox { border: 1px solid #3c3c3c; border-radius: 2px; padding: 2px 6px; background: #3c3c3c; color: #d4d4d4; min-width: 88px; }
+QLineEdit#SideSearch { border: 1px solid #3c3c3c; border-radius: 2px; padding: 4px 7px; margin: 5px 6px; background: #3c3c3c; color: #d4d4d4; }
+QLineEdit { border: 1px solid #3c3c3c; border-radius: 2px; padding: 3px 6px; background: #3c3c3c; color: #d4d4d4; }
+QTabWidget::pane { border: 0; background: #1e1e1e; }
+QTabBar::tab { background: #2d2d2d; color: #969696; border: 0; padding: 5px 11px; font-size: 12px; }
+QTabBar::tab:selected { background: #1e1e1e; color: #ffffff; }
+QTabBar::tab:hover:!selected { background: #383838; }
+QWidget#Panel QTabBar::tab { padding: 3px 10px; }
+QListWidget, QTreeWidget { border: 0; background: transparent; color: #d4d4d4; font-size: 12px; }
+QListWidget::item, QTreeWidget::item { padding: 2px 6px; border: 0; }
+QListWidget::item:selected, QTreeWidget::item:selected { background: #094771; color: #ffffff; }
+QHeaderView::section { background: #252526; color: #9d9d9d; border: 0; padding: 3px 6px; font-size: 11px; }
+QTextEdit, QPlainTextEdit { background: #1e1e1e; color: #d4d4d4; border: 0; font-size: 12px; }
+QSplitter::handle { background: #2b2b2b; }
+QSplitter::handle:horizontal { width: 2px; }
+QSplitter::handle:vertical { height: 2px; }
+QScrollBar:vertical, QScrollBar:horizontal { background: transparent; border: 0; }
+QScrollBar:vertical { width: 10px; }
+QScrollBar:horizontal { height: 10px; }
+QScrollBar::handle { background: #424242; border-radius: 5px; min-height: 24px; min-width: 24px; }
+QScrollBar::handle:hover { background: #585858; }
+QScrollBar::add-line, QScrollBar::sub-line { width: 0; height: 0; }
+QMenu { background: #252526; border: 1px solid #454545; padding: 4px; color: #d4d4d4; }
+QMenu::item { padding: 5px 24px; }
+QMenu::item:selected { background: #094771; }
+)CSS");
+
+    qApp->setStyleSheet(m_dark ? dark : light);
+    m_titleBar->applyTheme(m_dark, foreground(), muted(), accent());
+    refreshIcons();
+
+    for (auto it = m_tabs.constBegin(); it != m_tabs.constEnd(); ++it) {
+        auto* e = qobject_cast<CodeEditor*>(it.key());
+        if (!e) continue;
+        e->setDark(m_dark);
+    }
+    refreshFiles();
+    refreshExamples();
+    BuildResult keep;
+    keep.diagnostics = m_lastDiagnostics;
+    refreshProblems(keep);
 }
 
-void MainWindow::saveSettings() {
-    QSettings settings(QStringLiteral("WeiFoundation"), QStringLiteral("WeiStudio"));
-    settings.setValue(QStringLiteral("dark"), m_dark);
-    settings.setValue(QStringLiteral("target"), m_target);
-    settings.setValue(QStringLiteral("check"), m_checkFlag);
-    settings.setValue(QStringLiteral("flags"), m_flags);
-    settings.setValue(QStringLiteral("fontSize"), m_fontSize);
-    settings.setValue(QStringLiteral("geometry"), saveGeometry());
+void MainWindow::refreshIcons() {
+    const qreal dpr = hidpi::dpr();
+    const QColor c = muted();
+    const QColor ac = accent();
+
+    m_actExplorer->setIcon(SvgIcons::icon(SvgIcons::Id::Files, c, 18));
+    m_actDebug->setIcon(SvgIcons::icon(SvgIcons::Id::Play, c, 18));
+
+    const QVector<SvgIcons::Id> panelIds = {
+        SvgIcons::Id::Problems, SvgIcons::Id::Output, SvgIcons::Id::Build,
+        SvgIcons::Id::Code, SvgIcons::Id::Norm, SvgIcons::Id::Book,
+        SvgIcons::Id::Pipeline, SvgIcons::Id::Help
+    };
+    for (int i = 0; i < m_panelTabs->count() && i < panelIds.size(); ++i)
+        m_panelTabs->setTabIcon(i, SvgIcons::icon(panelIds.at(i), c, 13));
+
+    for (int i = 0; i < m_editorTabs->count(); ++i)
+        m_editorTabs->setTabIcon(i, SvgIcons::icon(SvgIcons::Id::Code, c, 13));
+
+    // File / example / outline icons.
+    for (int i = 0; i < m_fileList->count(); ++i) {
+        QListWidgetItem* item = m_fileList->item(i);
+        if (item && item->data(Qt::UserRole).isValid())
+            item->setIcon(SvgIcons::icon(SvgIcons::Id::Code, ac, 14));
+    }
+    for (int i = 0; i < m_exampleList->count(); ++i) {
+        QListWidgetItem* item = m_exampleList->item(i);
+        if (!item || !item->data(Qt::UserRole).isValid()) continue;
+        const bool expected = item->data(Qt::UserRole + 1).toBool();
+        item->setIcon(SvgIcons::icon(expected ? SvgIcons::Id::Check : SvgIcons::Id::Code,
+                                     expected ? QColor(QStringLiteral("#12805a")) : c, 14));
+    }
+    for (int i = 0; i < m_outlineList->count(); ++i) {
+        QListWidgetItem* item = m_outlineList->item(i);
+        if (item && item->data(Qt::UserRole).isValid())
+            item->setIcon(SvgIcons::icon(SvgIcons::Id::Code, ac, 14));
+    }
+    for (int i = 0; i < m_problemList->count(); ++i) {
+        QListWidgetItem* item = m_problemList->item(i);
+        if (!item || !item->data(Qt::UserRole).isValid()) continue;
+        const bool warning = item->data(Qt::UserRole + 1).toBool();
+        item->setIcon(SvgIcons::icon(warning ? SvgIcons::Id::Warning : SvgIcons::Id::Error,
+                                     warning ? QColor(QStringLiteral("#b87509"))
+                                             : QColor(QStringLiteral("#d33d4c")), 14));
+    }
+    for (auto* button : m_root->findChildren<QToolButton*>()) {
+        const QString name = button->objectName();
+        if (name == QStringLiteral("TopTool") || name == QStringLiteral("PrimaryTool")) {
+            if (QAction* a = button->defaultAction()) {
+                const bool primary = name == QStringLiteral("PrimaryTool");
+                // Preserve the icon id stored on the action.
+                const int id = a->property("svgId").toInt();
+                if (id >= 0 && id <= static_cast<int>(SvgIcons::Id::Rocket))
+                    a->setIcon(SvgIcons::icon(static_cast<SvgIcons::Id>(id),
+                                              primary ? QColor(QStringLiteral("#ffffff")) : c, 14));
+            }
+        }
+    }
+    Q_UNUSED(dpr);
+    Q_UNUSED(ac);
 }
 
 void MainWindow::toggleTheme() {
@@ -408,6 +809,96 @@ void MainWindow::toggleTheme() {
     applyTheme();
     saveSettings();
     setStatus(m_dark ? QStringLiteral("已切换深色主题") : QStringLiteral("已切换浅色主题"));
+}
+
+void MainWindow::configureDemo(int darkMode, int bottomTab, int sideTab) {
+    if (darkMode >= 0) {
+        const bool dark = (darkMode == 1);
+        if (dark != m_dark) { m_dark = dark; applyTheme(); }
+    }
+    if (bottomTab >= 0 && bottomTab < m_panelTabs->count())
+        m_panelTabs->setCurrentIndex(bottomTab);
+    if (sideTab >= 0 && sideTab < m_sideStack->count())
+        showActivity(sideTab);
+}
+
+/* ---------------- frameless window behaviour ---------------- */
+
+void MainWindow::updateWindowShape() {
+    if (!m_central || !m_root || !m_titleBar) return;
+    const bool maximized = isMaximized();
+    m_root->setObjectName(maximized ? QStringLiteral("RootCardMax") : QStringLiteral("RootCard"));
+    m_root->style()->unpolish(m_root);
+    m_root->style()->polish(m_root);
+    // Native Windows rounded corners; maximised windows opt out.
+    windowfx::applyNativeCorner(winId(), maximized);
+    m_titleBar->setMaximized(maximized);
+}
+
+void MainWindow::toggleMaximized() {
+    if (isMaximized()) showNormal();
+    else showMaximized();
+}
+
+void MainWindow::showEvent(QShowEvent* event) {
+    QMainWindow::showEvent(event);
+    updateWindowShape();
+}
+
+void MainWindow::changeEvent(QEvent* event) {
+    if (event->type() == QEvent::WindowStateChange) updateWindowShape();
+    QMainWindow::changeEvent(event);
+}
+
+bool MainWindow::eventFilter(QObject* watched, QEvent* event) {
+    // Frameless resize handles.
+    if (!isMaximized() && event->type() == QEvent::MouseMove) {
+        auto* mouse = static_cast<QMouseEvent*>(event);
+        const QPoint local = mapFromGlobal(mouse->globalPosition().toPoint());
+        const int margin = 6;
+        Qt::Edges edges;
+        if (local.x() <= margin) edges |= Qt::LeftEdge;
+        if (local.x() >= width() - margin) edges |= Qt::RightEdge;
+        if (local.y() <= margin) edges |= Qt::TopEdge;
+        if (local.y() >= height() - margin) edges |= Qt::BottomEdge;
+        m_edge = edges;
+        const bool horizontal = edges & (Qt::LeftEdge | Qt::RightEdge);
+        const bool vertical = edges & (Qt::TopEdge | Qt::BottomEdge);
+        if (horizontal && vertical)
+            setCursor(((edges & Qt::LeftEdge) && (edges & Qt::TopEdge)) ||
+                      ((edges & Qt::RightEdge) && (edges & Qt::BottomEdge))
+                      ? Qt::SizeFDiagCursor : Qt::SizeBDiagCursor);
+        else if (horizontal) setCursor(Qt::SizeHorCursor);
+        else if (vertical) setCursor(Qt::SizeVerCursor);
+        else unsetCursor();
+    } else if (event->type() == QEvent::MouseButtonPress && !isMaximized() && m_edge) {
+        auto* mouse = static_cast<QMouseEvent*>(event);
+        if (mouse->button() == Qt::LeftButton && windowHandle()
+            && windowHandle()->startSystemResize(m_edge))
+            return true;
+    }
+    Q_UNUSED(watched);
+    return QMainWindow::eventFilter(watched, event);
+}
+
+void MainWindow::loadSettings() {
+    QSettings settings(QStringLiteral("BlockFlow"), QStringLiteral("BlockFlow"));
+    m_dark = settings.value(QStringLiteral("dark"), true).toBool();
+    m_target = settings.value(QStringLiteral("target"), QStringLiteral("win64")).toString();
+    m_checkFlag = settings.value(QStringLiteral("check"), QString()).toString();
+    m_flags = settings.value(QStringLiteral("flags"), QStringList{ QStringLiteral("--verbose") }).toStringList();
+    m_fontSize = settings.value(QStringLiteral("fontSize"), 10).toInt();
+    m_savedGeometry = settings.value(QStringLiteral("geometry")).toByteArray();
+}
+
+void MainWindow::saveSettings() {
+    QSettings settings(QStringLiteral("BlockFlow"), QStringLiteral("BlockFlow"));
+    settings.setValue(QStringLiteral("dark"), m_dark);
+    settings.setValue(QStringLiteral("target"), m_target);
+    settings.setValue(QStringLiteral("check"), m_checkFlag);
+    settings.setValue(QStringLiteral("flags"), m_flags);
+    settings.setValue(QStringLiteral("fontSize"), m_fontSize);
+    settings.setValue(QStringLiteral("geometry"), saveGeometry());
 }
 
 void MainWindow::closeEvent(QCloseEvent* event) {
@@ -460,10 +951,11 @@ void MainWindow::openDocument(const QString& name, const QString& scope, const Q
             it.value().stdinText = example->stdinText;
         }
         m_editorTabs->setCurrentWidget(existing);
-        {
+        if (m_dialectBox) {
             QSignalBlocker blocker(m_dialectBox);
             m_dialectBox->setCurrentIndex(static_cast<int>(dialect));
         }
+        m_titleBar->setDocument(name);
         refreshOutline();
         return;
     }
@@ -473,10 +965,6 @@ void MainWindow::openDocument(const QString& name, const QString& scope, const Q
     e->setFontSize(m_fontSize);
     e->setDialect(dialect);
     e->setDark(m_dark);
-    QPalette pal = e->palette();
-    pal.setColor(QPalette::Base, QColor(m_dark ? "#171c26" : "#ffffff"));
-    pal.setColor(QPalette::Text, QColor(m_dark ? "#e4e9f4" : "#1c2333"));
-    e->setPalette(pal);
     e->document()->setModified(false);
 
     TabData data;
@@ -491,14 +979,26 @@ void MainWindow::openDocument(const QString& name, const QString& scope, const Q
     }
     m_tabs.insert(e, data);
     const int index = m_editorTabs->addTab(e, name);
+    m_editorTabs->setTabIcon(index, SvgIcons::icon(SvgIcons::Id::Code, muted(), 13));
     m_editorTabs->setCurrentIndex(index);
+    m_titleBar->setDocument(name);
+    m_breadcrumb->setText(name);
+    m_statusBar->setDialect(QString::fromUtf8(wei::dialectName(dialect)));
+    m_statusBar->setDocumentInfo(content.count(QLatin1Char('\n')) + 1, content.size());
 
-    {
+    if (m_dialectBox) {
         QSignalBlocker blocker(m_dialectBox);
         m_dialectBox->setCurrentIndex(static_cast<int>(dialect));
     }
     connect(e, &CodeEditor::cursorChanged, this, &MainWindow::onCursorChanged);
     connect(e, &CodeEditor::saveRequested, this, &MainWindow::saveFile);
+    connect(e, &CodeEditor::breakpointsChanged, this, &MainWindow::onBreakpointsChanged);
+    connect(e->document(), &QTextDocument::contentsChanged, this, [this, e]() {
+        if (!m_tabs.contains(e) || m_editorTabs->currentWidget() != e) return;
+        const QString text = e->toPlainText();
+        m_statusBar->setDocumentInfo(text.count(QLatin1Char('\n')) + 1, text.size());
+        if (m_debugger && !m_debugger->isActive()) m_debugger->loadSource(text);
+    });
     connect(e->document(), &QTextDocument::modificationChanged, this,
             [this, e](bool modified) {
                 if (!m_tabs.contains(e)) return;
@@ -507,26 +1007,36 @@ void MainWindow::openDocument(const QString& name, const QString& scope, const Q
                 if (i >= 0)
                     m_editorTabs->setTabText(i, m_tabs[e].name + (modified ? QStringLiteral(" *") : QString()));
             });
+
+    if (m_debugger && !m_debugger->isActive()) m_debugger->loadSource(content);
+    m_debugger->setBreakpoints(e->breakpoints());
+    onDebugUpdated();
     refreshOutline();
 }
 
 void MainWindow::onTabChanged(int index) {
     auto* e = qobject_cast<CodeEditor*>(m_editorTabs->widget(index));
     if (!e) return;
-    {
+    if (m_dialectBox) {
         QSignalBlocker blocker(m_dialectBox);
         m_dialectBox->setCurrentIndex(static_cast<int>(e->dialect()));
     }
-    if (m_tabs.contains(e)) {
-        const TabData& data = m_tabs.value(e);
-        if (data.hasExpected) {
-            m_exampleInfo->setText(QStringLiteral("%1\n方言 %2 · 预期退出码 %3\n预期输出：%4")
-                .arg(data.name).arg(QString::fromUtf8(wei::dialectKey(data.dialect)))
-                .arg(data.expectedExit).arg(data.expected));
-        }
+    const TabData data = m_tabs.value(e);
+    m_titleBar->setDocument(data.name);
+    m_breadcrumb->setText(data.name);
+    m_statusBar->setDialect(QString::fromUtf8(wei::dialectName(e->dialect())));
+    m_statusBar->setDocumentInfo(e->toPlainText().count(QLatin1Char('\n')) + 1,
+                                 e->toPlainText().size());
+    if (data.hasExpected) {
+        m_exampleInfo->setText(QStringLiteral("%1\n方言 %2 · 预期退出码 %3\n预期输出：%4")
+            .arg(data.name).arg(QString::fromUtf8(wei::dialectKey(data.dialect)))
+            .arg(data.expectedExit).arg(data.expected));
     }
-    e->setDiagnostics(m_lastBuiltFile == (m_tabs.contains(e) ? m_tabs.value(e).name : QString())
-                          ? m_lastDiagnostics : QVector<wei::Diagnostic>());
+    e->setDiagnostics(m_lastBuiltFile == data.name ? m_lastDiagnostics : QVector<wei::Diagnostic>());
+    if (m_debugger && !m_debugger->isActive()) m_debugger->loadSource(e->toPlainText());
+    m_debugger->setBreakpoints(e->breakpoints());
+    e->setDebugLine(m_debugger->currentLine());
+    onDebugUpdated();
     refreshOutline();
     onCursorChanged(e->textCursor().blockNumber() + 1, e->textCursor().columnNumber() + 1);
 }
@@ -554,11 +1064,12 @@ void MainWindow::onDialectChanged(int index) {
     const auto dialect = static_cast<wei::Dialect>(index);
     e->setDialect(dialect);
     data->dialect = dialect;
+    m_statusBar->setDialect(QString::fromUtf8(wei::dialectName(dialect)));
     setStatus(QStringLiteral("方言：") + QString::fromUtf8(wei::dialectName(dialect)));
 }
 
 void MainWindow::onCursorChanged(int line, int col) {
-    m_posLabel->setText(QStringLiteral("行 %1, 列 %2").arg(line).arg(col));
+    m_statusBar->setPosition(line, col);
 }
 
 void MainWindow::newFile() {
@@ -617,13 +1128,18 @@ void MainWindow::saveFile() {
 
 void MainWindow::refreshFiles() {
     m_fileList->clear();
-    for (const QString& name : m_compiler->workspaceFiles()) {
-        auto* item = new QListWidgetItem(QStringLiteral("◆  ") + name);
+    const QStringList files = m_compiler->workspaceFiles();
+    for (const QString& name : files) {
+        auto* item = new QListWidgetItem(name);
+        item->setIcon(SvgIcons::icon(SvgIcons::Id::Code, accent(), 14));
         item->setData(Qt::UserRole, name);
         m_fileList->addItem(item);
     }
-    if (m_fileList->count() == 0)
-        new QListWidgetItem(QStringLiteral("（工作区为空，按 Ctrl+S 保存）"), m_fileList);
+    if (files.isEmpty()) {
+        auto* item = new QListWidgetItem(QStringLiteral("（工作区为空，按 Ctrl+S 保存）"));
+        item->setFlags(Qt::NoItemFlags);
+        m_fileList->addItem(item);
+    }
 }
 
 void MainWindow::refreshExamples() {
@@ -646,11 +1162,15 @@ void MainWindow::refreshExamples() {
         auto* header = new QListWidgetItem(QString::fromUtf8(group.label)
             + QStringLiteral("  ·  ") + QString::number(matches.size()));
         header->setFlags(Qt::NoItemFlags);
-        header->setBackground(QColor(m_dark ? "#262d3c" : "#eef1f8"));
+        header->setForeground(muted());
         m_exampleList->addItem(header);
         for (const ExampleEntry& e : matches) {
-            auto* item = new QListWidgetItem((e.hasExpected ? QStringLiteral("✓  ") : QStringLiteral("◇  ")) + e.file);
+            auto* item = new QListWidgetItem(e.file);
+            const QColor color = e.hasExpected ? QColor(QStringLiteral("#12805a")) : muted();
+            item->setIcon(SvgIcons::icon(e.hasExpected ? SvgIcons::Id::Check : SvgIcons::Id::Code,
+                                         color, 14));
             item->setData(Qt::UserRole, e.file);
+            item->setData(Qt::UserRole + 1, e.hasExpected);
             m_exampleList->addItem(item);
         }
     }
@@ -688,14 +1208,17 @@ void MainWindow::refreshOutline() {
     auto* e = editor();
     if (!e) return;
     for (const auto& symbol : wei::outline(toCore(e->toPlainText()))) {
-        auto* item = new QListWidgetItem(
-            (symbol.kind == "part" ? QStringLiteral("▣  ") : QStringLiteral("ƒ  "))
-            + fromCore(symbol.name) + QStringLiteral("   :") + QString::number(symbol.line));
+        auto* item = new QListWidgetItem(fromCore(symbol.name)
+            + QStringLiteral("   :") + QString::number(symbol.line));
+        item->setIcon(SvgIcons::icon(SvgIcons::Id::Code, accent(), 14));
         item->setData(Qt::UserRole, symbol.line);
         m_outlineList->addItem(item);
     }
-    if (m_outlineList->count() == 0)
-        new QListWidgetItem(QStringLiteral("（未发现 create.mod / part 声明）"), m_outlineList);
+    if (m_outlineList->count() == 0) {
+        auto* item = new QListWidgetItem(QStringLiteral("（未发现 create.mod / part 声明）"));
+        item->setFlags(Qt::NoItemFlags);
+        m_outlineList->addItem(item);
+    }
 }
 
 void MainWindow::onOutlineActivated(QListWidgetItem* item) {
@@ -714,7 +1237,7 @@ void MainWindow::onProblemActivated(QListWidgetItem* item) {
     if (index < 0 || index >= m_lastDiagnostics.size()) return;
     const wei::Diagnostic& d = m_lastDiagnostics.at(index);
     if (d.line > 0 && editor()) editor()->jumpTo(d.line, d.col > 0 ? d.col : 1);
-    else m_bottomTabs->setCurrentIndex(1);
+    else m_panelTabs->setCurrentIndex(BuildTab);
 }
 
 /* ---------------- build / run ---------------- */
@@ -748,10 +1271,11 @@ void MainWindow::doBuild(int mode) {
     TabData* data = tabData();
     if (mode == 3 && (!data || !data->hasExpected)) {
         setStatus(QStringLiteral("当前文件不是示例清单中的程序，无法自动校验"), true);
-        m_bottomTabs->setCurrentIndex(6);
+        m_panelTabs->setCurrentIndex(CodesTab);
         return;
     }
     m_busy = true;
+    m_statusBar->setBusy(true);
     setStatus(mode == 2 ? QStringLiteral("运行中…") : QStringLiteral("编译中…"));
     m_compiler->build(makeRequest(mode));
 }
@@ -763,41 +1287,51 @@ void MainWindow::verify() { doBuild(3); }
 
 void MainWindow::onBuildFinished() {
     m_busy = false;
+    m_statusBar->setBusy(false);
     showResult(m_compiler->lastResult());
 }
 
 void MainWindow::setStatus(const QString& text, bool bad) {
-    m_statusLabel->setText(QStringLiteral("●  ") + text);
-    m_statusLabel->setStyleSheet(QStringLiteral("color:") + (bad ? QStringLiteral("#d33d4c") : QStringLiteral("#12805a")));
-    statusBar()->showMessage(text, 4000);
+    m_statusBar->setMessage(text, bad);
 }
 
 void MainWindow::refreshProblems(const BuildResult& result) {
     m_problemList->clear();
     m_lastDiagnostics = result.diagnostics;
+    int errors = 0;
+    int warnings = 0;
+
     if (result.diagnostics.isEmpty()) {
-        new QListWidgetItem(QStringLiteral("✓  没有诊断信息"), m_problemList);
-        return;
-    }
-    for (int i = 0; i < result.diagnostics.size(); ++i) {
-        const wei::Diagnostic& d = result.diagnostics.at(i);
-        QString location;
-        if (!d.file.empty()) location += QFileInfo(fromCore(d.file)).fileName();
-        if (d.line > 0) location += QStringLiteral(":%1:%2").arg(d.line).arg(d.col);
-        QString text = (d.severity == "warning" ? QStringLiteral("⚠  ") : QStringLiteral("✖  "))
-            + fromCore(d.message);
-        if (!d.code.empty()) text += QStringLiteral("   [") + fromCore(d.code) + QStringLiteral("]");
-        if (!location.isEmpty()) text += QStringLiteral("\n    ") + location;
-        if (!d.help.empty()) text += QStringLiteral("\n    help: ") + fromCore(d.help.front());
-        if (!d.stage.empty()) text += QStringLiteral("\n    阶段: ") + fromCore(d.stage);
-        auto* item = new QListWidgetItem(text);
-        item->setData(Qt::UserRole, i);
+        auto* item = new QListWidgetItem(QStringLiteral("✓  没有诊断信息，代码看起来很干净"));
+        item->setFlags(Qt::NoItemFlags);
         m_problemList->addItem(item);
+    } else {
+        for (int i = 0; i < result.diagnostics.size(); ++i) {
+            const wei::Diagnostic& d = result.diagnostics.at(i);
+            const bool warning = d.severity == QStringLiteral("warning");
+            if (warning) ++warnings; else ++errors;
+            QString location;
+            if (!d.file.empty()) location += QFileInfo(fromCore(d.file)).fileName();
+            if (d.line > 0) location += QStringLiteral(":%1:%2").arg(d.line).arg(d.col);
+            QString text = fromCore(d.message);
+            if (!d.code.empty()) text += QStringLiteral("   [") + fromCore(d.code) + QStringLiteral("]");
+            if (!location.isEmpty()) text += QStringLiteral("\n    ") + location;
+            if (!d.help.empty()) text += QStringLiteral("\n    help: ") + fromCore(d.help.front());
+            if (!d.stage.empty()) text += QStringLiteral("\n    阶段: ") + fromCore(d.stage);
+            auto* item = new QListWidgetItem(text);
+            const QColor color = warning ? QColor(QStringLiteral("#b87509")) : QColor(QStringLiteral("#d33d4c"));
+            item->setIcon(SvgIcons::icon(warning ? SvgIcons::Id::Warning : SvgIcons::Id::Error, color, 14));
+            item->setData(Qt::UserRole, i);
+            item->setData(Qt::UserRole + 1, warning);
+            m_problemList->addItem(item);
+        }
     }
+    m_statusBar->setProblems(errors, warnings);
 }
 
 void MainWindow::showResult(const BuildResult& result) {
-    m_commandLabel->setText(result.command.isEmpty() ? QStringLiteral("（仅运行，跳过编译）") : result.command);
+    m_commandLabel->setText(result.command.isEmpty()
+        ? QStringLiteral("（仅运行，跳过编译）") : result.command);
     QStringList log;
     if (!result.stdoutText.isEmpty()) log << QStringLiteral("── stdout ──\n") + result.stdoutText;
     if (!result.stderrText.isEmpty()) log << QStringLiteral("── stderr / 诊断 ──\n") + result.stderrText;
@@ -809,6 +1343,7 @@ void MainWindow::showResult(const BuildResult& result) {
     m_normView->setPlainText(result.normalized.isEmpty()
         ? QStringLiteral("（本次未生成 -emit-norm 文件；wei27 源码下编译器不输出改写结果）")
         : result.normalized);
+    if (!result.command.isEmpty()) m_statusBar->setBuildTime(result.buildMs);
 
     m_lastBuiltFile = tabData() ? tabData()->name : QString();
     refreshProblems(result);
@@ -840,15 +1375,106 @@ void MainWindow::showResult(const BuildResult& result) {
 
     const bool failed = !result.ok || (result.hasRun && result.matchChecked && !result.match)
         || (result.hasRun && result.runStderr.contains(QStringLiteral("No executable")));
-    if (!result.ok && !result.diagnostics.isEmpty()) m_bottomTabs->setCurrentIndex(2);
-    else if (result.hasRun) m_bottomTabs->setCurrentIndex(0);
-    else m_bottomTabs->setCurrentIndex(1);
+    if (!result.ok && !result.diagnostics.isEmpty()) m_panelTabs->setCurrentIndex(ProblemsTab);
+    else if (result.hasRun) m_panelTabs->setCurrentIndex(OutputTab);
+    else m_panelTabs->setCurrentIndex(BuildTab);
 
     QString status = result.ok ? QStringLiteral("构建成功") : QStringLiteral("构建失败");
     if (result.hasRun && result.matchChecked && result.match) status = QStringLiteral("示例校验通过");
     if (result.hasRun && result.matchChecked && !result.match) status = QStringLiteral("校验未通过");
     if (result.command.isEmpty() && result.ok) status = QStringLiteral("运行完成");
     setStatus(status, failed);
+}
+
+/* ---------------- debugging ---------------- */
+
+void MainWindow::showActivity(int index) {
+    if (index < 0 || index >= m_sideStack->count()) return;
+    m_sideStack->setCurrentIndex(index);
+    m_actExplorer->setChecked(index == ExplorerPage);
+    m_actDebug->setChecked(index == DebugPage);
+}
+
+void MainWindow::debugStart() {
+    auto* e = editor();
+    if (!e) { setStatus(QStringLiteral("没有打开的源文件"), true); return; }
+    m_debugger->loadSource(e->toPlainText());
+    m_debugger->setBreakpoints(e->breakpoints());
+    showActivity(DebugPage);
+    m_debugger->start();
+}
+
+void MainWindow::debugStepOver() {
+    auto* e = editor();
+    if (!e) return;
+    if (!m_debugger->isActive()) {
+        m_debugger->loadSource(e->toPlainText());
+        m_debugger->setBreakpoints(e->breakpoints());
+        showActivity(DebugPage);
+    }
+    m_debugger->stepOver();
+}
+
+void MainWindow::debugStepInto() {
+    auto* e = editor();
+    if (!e) return;
+    if (!m_debugger->isActive()) {
+        m_debugger->loadSource(e->toPlainText());
+        m_debugger->setBreakpoints(e->breakpoints());
+        showActivity(DebugPage);
+    }
+    m_debugger->stepInto();
+}
+
+void MainWindow::debugStepOut() { m_debugger->stepOut(); }
+
+void MainWindow::debugStop() { m_debugger->stop(); }
+
+void MainWindow::onDebugLine(int line) {
+    if (auto* e = editor()) e->setDebugLine(line);
+}
+
+void MainWindow::onDebugState(bool active) {
+    m_dbgStop->setEnabled(active);
+    setStatus(active ? QStringLiteral("调试中（源码级模拟）") : QStringLiteral("调试已停止"));
+}
+
+void MainWindow::onDebugOutput(const QString& text) {
+    m_debugConsole->append(text);
+}
+
+void MainWindow::onDebugUpdated() {
+    // Variables
+    m_debugVars->clear();
+    for (const auto& v : m_debugger->variables()) {
+        auto* item = new QTreeWidgetItem({ v.name, v.value });
+        m_debugVars->addTopLevelItem(item);
+    }
+    // Call stack
+    m_debugStack->clear();
+    const QStringList stack = m_debugger->callStack();
+    if (stack.isEmpty())
+        m_debugStack->addItem(QStringLiteral("（无活动帧）"));
+    else
+        m_debugStack->addItems(stack);
+    // Breakpoints
+    onBreakpointsChanged();
+}
+
+void MainWindow::onBreakpointsChanged() {
+    m_debugBreakpoints->clear();
+    auto* e = editor();
+    if (!e) return;
+    const QSet<int> lines = e->breakpoints();
+    m_debugger->setBreakpoints(lines);
+    QStringList sorted;
+    for (int line : lines) sorted << QString::number(line);
+    std::sort(sorted.begin(), sorted.end());
+    if (sorted.isEmpty())
+        m_debugBreakpoints->addItem(QStringLiteral("（无断点 · F2 或点击行号槽添加）"));
+    else
+        for (const QString& line : sorted)
+            m_debugBreakpoints->addItem(QStringLiteral("行 ") + line);
 }
 
 /* ---------------- options / help ---------------- */
@@ -874,8 +1500,8 @@ void MainWindow::onOptions() {
     form->addRow(QStringLiteral("检查强度"), check);
 
     auto* fontBox = new QComboBox;
-    for (int size = 10; size <= 18; ++size) fontBox->addItem(QString::number(size) + QStringLiteral(" pt"));
-    fontBox->setCurrentIndex(qBound(0, m_fontSize - 10, fontBox->count() - 1));
+    for (int size = 9; size <= 18; ++size) fontBox->addItem(QString::number(size) + QStringLiteral(" pt"));
+    fontBox->setCurrentIndex(qBound(0, m_fontSize - 9, fontBox->count() - 1));
     form->addRow(QStringLiteral("编辑器字号"), fontBox);
 
     struct FlagBox { const char* flag; const char* label; };
@@ -894,10 +1520,22 @@ void MainWindow::onOptions() {
         form->addRow(QString(), box);
         checks.append(box);
     }
-    auto* mtgInfo = new QLabel(m_compiler->mtgPath());
-    mtgInfo->setWordWrap(true);
-    mtgInfo->setTextInteractionFlags(Qt::TextSelectableByMouse);
-    form->addRow(QStringLiteral("编译器"), mtgInfo);
+    auto* compilerRow = new QWidget;
+    auto* compilerLayout = new QHBoxLayout(compilerRow);
+    compilerLayout->setContentsMargins(0, 0, 0, 0);
+    auto* compilerEdit = new QLineEdit(m_compiler->mtgPath());
+    compilerEdit->setPlaceholderText(QStringLiteral("mtg.exe 所在目录"));
+    auto* browseButton = new QPushButton(QStringLiteral("浏览…"));
+    compilerLayout->addWidget(compilerEdit, 1);
+    compilerLayout->addWidget(browseButton);
+    form->addRow(QStringLiteral("编译器"), compilerRow);
+    connect(browseButton, &QPushButton::clicked, compilerRow, [compilerEdit, compilerRow]() {
+        const QString picked = QFileDialog::getOpenFileName(
+            compilerRow, QStringLiteral("选择 mtg.exe"), compilerEdit->text(),
+            QStringLiteral("MTG 编译器 (mtg.exe mtg);;所有文件 (*.*)"));
+        if (!picked.isEmpty())
+            compilerEdit->setText(QFileInfo(picked).absolutePath());
+    });
 
     auto* buttons = new QDialogButtonBox(QDialogButtonBox::Ok | QDialogButtonBox::Cancel);
     layout->addWidget(buttons);
@@ -911,20 +1549,40 @@ void MainWindow::onOptions() {
     m_flags.clear();
     for (int i = 0; i < checks.size(); ++i)
         if (checks.at(i)->isChecked()) m_flags << QString::fromUtf8(boxes[i].flag);
-    m_fontSize = fontBox->currentIndex() + 10;
+    m_fontSize = fontBox->currentIndex() + 9;
     for (auto it = m_tabs.constBegin(); it != m_tabs.constEnd(); ++it)
         if (auto* e = qobject_cast<CodeEditor*>(it.key())) e->setFontSize(m_fontSize);
+    m_statusBar->setTarget(m_target);
     saveSettings();
     setStatus(QStringLiteral("编译选项已更新"));
+
+    // Persist the compiler root so the IDE never has to ask again on startup.
+    const QString compilerRoot = compilerEdit->text().trimmed();
+    if (!compilerRoot.isEmpty()) {
+        QSettings settings(QStringLiteral("BlockFlow"), QStringLiteral("BlockFlow"));
+        settings.setValue(QStringLiteral("compilerRoot"), compilerRoot);
+        m_compiler->configure(compilerRoot);
+        m_statusBar->setCompiler(m_compiler->version().section(QStringLiteral(" - "), 0, 0));
+        setStatus(m_compiler->available() ? QStringLiteral("编译器已就绪")
+                                          : QStringLiteral("该目录下未找到 mtg.exe"),
+                  !m_compiler->available());
+    }
 }
 
-void MainWindow::showHelp() { m_bottomTabs->setCurrentIndex(6); }
+void MainWindow::showHelp() { m_panelTabs->setCurrentIndex(HelpTab); }
 
 void MainWindow::about() {
-    QMessageBox::about(this, QStringLiteral("关于 Wei Studio"),
-        QStringLiteral("<h3>Wei Studio</h3><p>Qt 6 Widgets 版本的维语言 IDE。</p>"
-                       "<p>编译器：%1</p><p>工作区：%2</p>"
-                       "<p>核心词法 / 诊断逻辑为纯 C++17，界面使用 Qt Widgets；"
-                       "源码与生成物均在本机。</p>")
-        .arg(m_compiler->mtgPath(), m_compiler->workspace()));
+    QMessageBox::about(this, QStringLiteral("关于 BlockFlow"),
+        QStringLiteral("<h3>%1</h3>"
+                       "<p><b>%2</b></p>"
+                       "<p>构建日期：%3<br>编译器内核：%4</p>"
+                       "<p>VS Code 风格的 Wei / MTG 语言 IDE，基于 Qt 6 Widgets。<br>"
+                       "调试为源码级模拟调试（mtg 不暴露调试协议）。</p>"
+                       "<p>编译器路径：%5<br>工作区：%6</p>")
+        .arg(releaseInfo::fullName(),
+             QString::fromLatin1(releaseInfo::channel),
+             QString::fromLatin1(releaseInfo::build),
+             m_compiler->version().isEmpty()
+                 ? QStringLiteral("未检测到") : m_compiler->version(),
+             m_compiler->mtgPath(), m_compiler->workspace()));
 }

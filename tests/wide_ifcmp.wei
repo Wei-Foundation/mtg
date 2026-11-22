@@ -1,0 +1,8 @@
+create.mod Main::main() {
+    create.int v = 1;
+    if (v < 0) {
+        do.emit::111;
+    } else {
+        do.emit::222;
+    }
+}

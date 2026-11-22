@@ -1,0 +1,6 @@
+create.mod F::g() {
+    do.emit::100;
+}
+create.mod Main::main() {
+    do.emit::7;
+}

@@ -1,0 +1,6 @@
+create.mod Main::main() {
+    create.int x = 5;
+    do.emit::x is int;
+    do.emit::x in 1..10;
+    do.emit::x in 6..9;
+}

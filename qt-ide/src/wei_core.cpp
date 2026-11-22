@@ -1,4 +1,4 @@
-// Wei Studio - Qt-free core implementation.
+// BlockFlow - Qt-free core implementation.
 #include "wei_core.h"
 
 #include <algorithm>
@@ -52,6 +52,8 @@ const std::vector<std::string>& kwChinese() {
 协程 异步 等待 宏 契约 导入 来自 作为 与 或 非 是 在 的 当 则 对所有 存在 转换
 类型Of 大小Of 新建 释放 让出 产出 输出 输入 加以 減以 乘以 除以 加 減 减 乘 除
 取餘 取余 餘 余 不等於 不等于 不大於 不小于 大於 大于 小於 小于 等於 等于
+依赖 需 供给 提供 包 用 引入
+优先队列 建 大小 零素 顶 推 弹 清 回收
 。 ， 、 「 」 『 』
 )ZH");
     return v;
@@ -59,14 +61,17 @@ const std::vector<std::string>& kwChinese() {
 
 const std::vector<std::string>& kwClassical() {
     static const std::vector<std::string> v = splitWords(R"WY(
-吾有一數 吾有一術 吾有一爻 吾有一浮 吾有一言 吾有一物 吾有一指 吾有一元
+吾有一數 吾有一術 吾有一爻 吾有一浮 吾有一言 吾有一物 吾有一指 吾有一元 吾有一模
+吾有一数 吾有一术 今有一模 今有一数 今有一术
 今有一數 今有一術 今有一爻 今有一浮 今有一言 今有一物 今有一指 今有一元 吾有 今有
-一數 一術 一爻 一浮 一言 一物 一指 一元 名之曰 曰 其值為 其值为 為是 為 为 乃
-若非 若 否則也 否則 否则 不然 抑或 每當 當 当 遍歷 遍历 遍 凡有 凡是 凡
+一數 一術 一爻 一浮 一言 一物 一指 一元 一数 一术 名之曰 曰 其值為 其值为 為是 為 为 乃 即
+若非 若 設若 设若 假令 苟 誠 诚 否則也 否則 否则 不然 抑或
+每當 每当 當 当 遍歷 遍历 遍 凡有 凡是 凡
 其中有 中有 其有 止於此 歸 归 還 还 書之 書 书 輸出 输出 輸入 输入 取入
-且 或 非 陽 陰 真 假 加以 減以 乘以 除以 加 減 减 乘 除 取餘 取余 餘 余
-不大於 不小于 大於 大于 小於 小于 不等於 不等于 等於 等于 至 到 模塊 模块
-之 者 也 焉 矣 其 此 而 於 于 負 负 。 ， 、 「 」 『 』
+且 與 或 非 陽 陰 真 假 加以 減以 乘以 除以 加 減 减 乘 除 取餘 取余 餘 余
+不大於 不大于 不小於 不小于 大於 大于 多於 多于 勝於 胜于 小於 小于 少於 少于 不及
+不等於 不等于 等於 等于 至 到 模塊 模块
+之 者 也 焉 矣 其 此 而 於 于 夫 盖 蓋 故 是以 凡此 負 负 。 ， 、 「 」 『 』
 )WY");
     return v;
 }
@@ -88,7 +93,7 @@ const std::unordered_set<std::string>& literalSet() {
     return s;
 }
 const std::unordered_set<std::string>& cjkTypeSet() {
-    static const std::unordered_set<std::string> s = splitToSet("整型 浮点 布尔 文本 万能 指针 元组 函数 一數 一術 一爻 一浮 一言 一物 一指 一元");
+    static const std::unordered_set<std::string> s = splitToSet("整型 浮点 布尔 文本 万能 指针 元组 函数 一數 一術 一爻 一浮 一言 一物 一指 一元 一数 一术");
     return s;
 }
 const std::unordered_set<std::string>& cjkBuiltinSet() {
@@ -276,6 +281,19 @@ const std::vector<Snippet>& snippets() {
           "创建.模块 Main::main() {\n    创建.整型 n = 3;\n    输出 \"你好，维语言！\";\n    输出 n;\n}\n", Dialect::Chinese },
         { "文言 Hello", "文言方言 · wenyan",
           "create.mod Main::main() {\n    吾有一數 曰甲。其值為十。書之甲。\n}\n", Dialect::Classical },
+        { "简体文言", "文言方言 · wenyan（简体 + 模块函数）",
+          "吾有一術 曰數學::進(int n).int {\n    歸 n 加 一。\n}\n\n"
+          "create.mod Main::main() {\n    吾有一数 曰甲 曰三。\n"
+          "    若 甲 不大于 五 {\n        書之 \"小於等於五\"。\n"
+          "    } 否则 {\n        書之 \"大於五\"。\n    }\n"
+          "    書之 數學::進(甲)。\n}\n", Dialect::Classical },
+        { "优先队列", "二叉堆最大堆 · import pq",
+          "import pq;\n\ncreate.mod Main::main() {\n"
+          "    create.ptr h = PQ::alloc(16);\n"
+          "    PQ::push(h, 5);\n    PQ::push(h, 2);\n    PQ::push(h, 9);\n"
+          "    do.emit::PQ::size(h);\n    do.emit::PQ::top(h);\n"
+          "    do.emit::PQ::pop(h);\n"
+          "    PQ::free(h);\n}\n", Dialect::Wei27 },
     };
     return v;
 }

@@ -1,0 +1,9 @@
+import bigint;
+create.mod Main::main() {
+    create.ptr a = Big::alloc(8);
+    Big::fromInt(a, 12345);
+    do.emit::Big::digits(a);
+    do.emit::Big::limb(a, 0);
+    do.emit::Big::sign(a);
+    Big::free(a);
+}

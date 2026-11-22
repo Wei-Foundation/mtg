@@ -1,5 +1,5 @@
 // Headless smoke test: exercises Compiler (QProcess -> mtg.exe -> generated exe)
-// without opening a window. Build target: WeiStudioSmoke.
+// without opening a window. Build target: BlockFlowSmoke.
 #include <QCoreApplication>
 #include <QFile>
 #include <QTimer>

@@ -1,0 +1,7 @@
+create.mod Main::main() {
+    create.ptr p = __rt_alloc(32);
+    p[0] = 13;
+    p[1] = 256;
+    do.emit::p[0];
+    do.emit::p[1];
+}

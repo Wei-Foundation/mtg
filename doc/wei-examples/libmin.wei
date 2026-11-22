@@ -1,0 +1,9 @@
+export create.mod Lib::setone(ptr b) {
+    b[0] = 0;
+    b[1] = 0;
+    b[2] = 1;
+    b[1] = 1;
+}
+export create.mod Lib::digits(ptr b).int {
+    return b[1];
+}

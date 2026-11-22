@@ -1,0 +1,8 @@
+create.mod Main::main() {
+    create.int s = 0;
+    for <i>; i <= 10; i++ {
+        if (i == 4) { break; }
+        s = s + i;
+    }
+    do.emit::s;
+}

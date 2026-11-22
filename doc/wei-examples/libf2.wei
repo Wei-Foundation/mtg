@@ -1,0 +1,14 @@
+export create.mod Lib::fromInt(ptr b, int v) {
+    b[0] = 0;
+    b[1] = 0;
+    while (v > 0) {
+        create.int d = v % 65536;
+        create.int n = b[1];
+        b[n + 2] = d;
+        b[1] = n + 1;
+        v = v / 65536;
+    }
+}
+export create.mod Lib::digits(ptr b).int {
+    return b[1];
+}

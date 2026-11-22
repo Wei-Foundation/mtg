@@ -1,0 +1,168 @@
+[
+  {
+    "id": "EXP-001-add",
+    "expected": "5",
+    "actual": "5",
+    "exit": 0,
+    "status": "PASS"
+  },
+  {
+    "id": "EXP-002-sub",
+    "expected": "6",
+    "actual": "6",
+    "exit": 0,
+    "status": "PASS"
+  },
+  {
+    "id": "EXP-003-mul",
+    "expected": "42",
+    "actual": "42",
+    "exit": 0,
+    "status": "PASS"
+  },
+  {
+    "id": "EXP-004-div",
+    "expected": "5",
+    "actual": "5",
+    "exit": 0,
+    "status": "PASS"
+  },
+  {
+    "id": "EXP-005-mod",
+    "expected": "2",
+    "actual": "2",
+    "exit": 0,
+    "status": "PASS"
+  },
+  {
+    "id": "EXP-006-pow",
+    "expected": "1024",
+    "actual": "8",
+    "exit": 0,
+    "status": "FAIL"
+  },
+  {
+    "id": "EXP-007-float",
+    "expected": "4",
+    "actual": "4",
+    "exit": 0,
+    "status": "PASS"
+  },
+  {
+    "id": "EXP-011-bitand",
+    "expected": "2",
+    "actual": "2",
+    "exit": 0,
+    "status": "PASS"
+  },
+  {
+    "id": "EXP-012-bitor",
+    "expected": "7",
+    "actual": "7",
+    "exit": 0,
+    "status": "PASS"
+  },
+  {
+    "id": "EXP-013-bitxor",
+    "expected": "5",
+    "actual": "5",
+    "exit": 0,
+    "status": "PASS"
+  },
+  {
+    "id": "EXP-014-bitnot",
+    "expected": "-1",
+    "actual": "-1",
+    "exit": 0,
+    "status": "PASS"
+  },
+  {
+    "id": "EXP-015-shl",
+    "expected": "16",
+    "actual": "16",
+    "exit": 0,
+    "status": "PASS"
+  },
+  {
+    "id": "EXP-016-shr",
+    "expected": "4",
+    "actual": "4",
+    "exit": 0,
+    "status": "PASS"
+  },
+  {
+    "id": "EXP-017-lt",
+    "expected": "1",
+    "actual": "1",
+    "exit": 0,
+    "status": "PASS"
+  },
+  {
+    "id": "EXP-018-gt",
+    "expected": "0",
+    "actual": "0",
+    "exit": 0,
+    "status": "PASS"
+  },
+  {
+    "id": "EXP-019-le",
+    "expected": "1",
+    "actual": "1",
+    "exit": 0,
+    "status": "PASS"
+  },
+  {
+    "id": "EXP-021-eq",
+    "expected": "1",
+    "actual": "1",
+    "exit": 0,
+    "status": "PASS"
+  },
+  {
+    "id": "EXP-022-ne",
+    "expected": "0",
+    "actual": "0",
+    "exit": 0,
+    "status": "PASS"
+  },
+  {
+    "id": "EXP-025-andand",
+    "expected": "0",
+    "actual": "0",
+    "exit": 0,
+    "status": "PASS"
+  },
+  {
+    "id": "EXP-026-oror",
+    "expected": "1",
+    "actual": "1",
+    "exit": 0,
+    "status": "PASS"
+  },
+  {
+    "id": "EXP-027-ternary",
+    "expected": "2",
+    "status": "COMPILE_FAIL",
+    "detail": "error[E0103]: 期望 ')', 实际拿到 '?'\n  --> C:\\Users\\Administrator\\AppData\\Local\\Temp\\irb_probe_xwbgieu5\\case.wei:2:17\n  = 来源: C:\\Users\\Administrator\\AppData\\Local\\Tem"
+  },
+  {
+    "id": "EXP-029-inc",
+    "expected": "2",
+    "actual": "2",
+    "exit": 0,
+    "status": "PASS"
+  },
+  {
+    "id": "EXP-030-pluseq",
+    "expected": "6",
+    "status": "COMPILE_FAIL",
+    "detail": "error[E0103]: 期望 ';', 实际拿到 '+='\n  --> C:\\Users\\Administrator\\AppData\\Local\\Temp\\irb_probe_4wu7c2a5\\case.wei:2:25\n  = 来源: C:\\Users\\Administrator\\AppData\\Local\\Te"
+  },
+  {
+    "id": "EXP-030-negmod",
+    "expected": "-1",
+    "actual": "-1",
+    "exit": 0,
+    "status": "PASS"
+  }
+]

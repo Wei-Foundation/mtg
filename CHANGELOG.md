@@ -4,8 +4,81 @@
 
 ## [未发布]
 
+### Added
+
+- **泛型显式类型实参增强**：`f<int>(x)`、`f<double>(2.5)`、`f<ptr.int>(p)` 等
+  内建类型/链式类型名可直接作显式类型实参；新增 `_` 占位符支持"部分显式、
+  部分推导"（如 `Pair::first<int, _>(5, 2.5)`）。`generic.wei` 演示同步扩展。
+- **`do.pause` 暂停语句**：`do.pause;` 打印 `按任意键继续···` 并等待一次按键，
+  `do.pause::"自定义提示语！";` 使用自定义提示，语义类似 Cmd `pause`；
+  中文/文言方言可用 `暂停`。新增 AST 节点、Parser、Win64/Linux64 代码生成，
+  交互式演示 `doc/wei-examples/pause_demo.wei`。
+- **缓冲式高速 `do.recv::`**：Win64 改用 msvcrt `scanf("%lld")`（此前每次
+  `ReadFile` 只读 64 字节并把块内所有数字拼成一个整数），现在一次粘贴全部
+  数据、一行多个整数、混合空白、负数、管道/重定向输入均正确；EOF 写 0，
+  不再自旋等待。Linux64 同步补上 EOF 归零。演示 `doc/wei-examples/input_paste.wei`。
+
+- **任意精度整数标准库（`bigint.wei`）**：新增纯 Wei 源码实现的无限精度
+  有符号整数，以 16 位 limb（基 2^16）表示，位数只受容量限制，不受 64/128
+  位内建类型约束。接口 `Big::alloc/free/clear/copy/fromInt/isZero/sign/
+  cmpAbs/cmp/addAbs/subAbs/add/sub/neg/mul/digits/limb`，含绝对值与带符号
+  加减、schoolbook 乘法（O(n·m)）。验证：2^200（13 limbs，最高 limb=256）、
+  2^100×2^100=2^200、100!（33 limbs）、5−12=−7 / 12−5=7。新增演示
+  `bigint_demo.wei`（默认/中文/文言三模式输出均为 `13 / 256`）、参考手册 §13.6。
+  与 `-wide` 分工：位数有上界且要极速用 `-wide`；突破位宽上限用 `bigint.wei`。
+- **二叉堆优先队列标准库（`pq.wei`）**：新增纯 Wei 源码实现的二叉堆最大堆
+  优先队列，支持任意多个独立实例。接口 `PQ::alloc/size/empty/top/push/pop/
+  clear/free`；同时提供等价中文别名模块 `优先队列::建/大小/零素/顶/推/弹/
+  清/回收`。一次 `import pq;` 即可用两套接口，默认 / 中文 / 文言三模式均验证。
+  新增英文演示 `pq_demo.wei`、中文演示 `pq_zh_demo.wei`、测试
+  `tests/pq_test.wei` 与 `tests/pq_zh_test.wei`，以及 IRB `MOD/002-priority-queue`
+  一致性用例。参考手册新增 §13.5。
+- **依赖管理特有关键字（Wei Native）**：新增 7 个中文别名映射到已有 wei27
+  token，覆盖依赖声明全链路：`依赖`→depends、`需`→require、
+  `供给`/`提供`→provides、`包`→package、`用`→use、`引入`→import。
+  改动位于 `src/main.cpp` 的 `kCjkKws`（词法层，wei27/中文/文言三模式生效）；
+  Parser 的 is_req/is_prov/package/use 判定零改动即可识别。IDE 高亮
+  `qt-ide/src/wei_core.cpp` 同步。新增 `tests/dep-keywords.wei` 与 IRB
+  `MOD/001-dep-keywords` 一致性用例（已接入 `bootstrap/run_irb.py` 执行）。
+
+### Fixed
+
+- **CTL-006/007：`for { if { break/continue } }` 误判**：此前 `brk_`/`cont_`
+  只在 `while` 通用路径建立，`for` 各特化路径均无循环跳转上下文，`break`/
+  `continue` 被误报“必须出现在循环内”。现把 `cont_` 改为 label 栈、新增
+  `patch_to()` 回填，含跳转的 `for` 绕开特化路径走通用路径并正确回填。
+  CTL-006 输出 `6`、CTL-007 输出 `12`。
+- **FN-001：无参无返回函数输出两次**：`__mod_entry` wrapper 此前无条件自动
+  调用所有无参 mod 方法，`F::g()` 被 `Main::main()` 显式调用后又被自动调用。
+  现只为入口模块（含 main/priority/init/deinit）生成自动调用，输出 `1`。
+- **`-wide` 128 位关系比较错误**（`<`/`<=`/`>`/`>=` 恒真或反转）：一是高位
+  比较 REX 位算错，`0x49 39 D9` 实为 `cmp r9,r11`，改为 `0x4C 39 D9`
+  （`cmp rcx,r11`）；二是 `finishCmp()` 把相等跳转 patch 到决策值块、低位块
+  被当顺序流，现重写为三分支控制流。24 组比较 `-wide` 与默认模式全部一致；
+  `bigint_demo -wide` 输出 `13/256`、`pq_demo -wide` 输出 `5/9/9/7/5/2/1/1`。
+- **`-wide` 真 128 位算术正确化**：此前 `gen_binary_wide()` 从未被
+  `ExprGen::operator()(Binary&)` 调用，`-wide` 只是关闭 64 位溢出检查后静默
+  回绕（`INT64_MAX + 1` 输出 `-9223372036854775808`）。现已接通真正的
+  `add/adc`、`sub/sbb`、128×128 乘法与六路比较；补上赋值高位写回
+  `WideHiGuard`、Win64 128 位十进制打印桩、窄值符号扩展。
+- **`-wide` 热循环提速 2.4×→1.0×**：根因是 `wide_mode_` 一律跳过所有循环
+  优化。现对"被 `proveAccumNoOverflow` 证明全程在 int64 内"的循环，临时走
+  normal 的寄存器提升 + LEA 路径，出口把影子高位同步为 lo 的符号扩展；
+  并让 `rngOf(Ident)` 认 `acc_abs_bound_`，使窄循环里的 `i*3` 走 LEA 而非
+  `imul + jno`。公平 A/B（同一编译器生成两边）：1e8 次 ratio≈0.98×，
+  1e9 次 ratio≈0.98×，即 `-wide` 已不慢于默认 64 位。
+  正确性同步验证：`9223372036854775807 + 1` → `9223372036854775808`，
+  基准 `s = Σ(i*3-7)` 输出不变。
+- **中文模式依赖关键字误改标识符**：最初把 `用`→use 等 7 条关键字规则加进
+  `kChineseRules`（规范化层为子串替换），导致 `应用` 被改写成 `应use`、
+  `数学::加` 被既有运算符规则改成 `数学::+`。已移除这 7 条重复规则，依赖
+  关键字统一由词法层 `kCjkKws` 识别；官方用例函数名改为 `算` 以避开中文
+  方言的 `加`→`+` 运算符映射。现在默认 / `zh` / `wenyan` 三模式均输出 `5`。
+
 ### Changed
 
+- `pause` 现为保留关键字（语句 `do.pause` / 中文 `暂停`）。旧源码中若把
+  `pause` 当变量名使用需改名；可用反引号 `` `pause` `` 强制当标识符（§2.3）。
 - 代码生成改为**单遍**：`doBuild` 不再调用第二次 `generate()`。第一遍按
   `pe_data_rel_=0` 发射，数据区偏移确定后只回填依赖数据区绝对地址的 disp32
   （`NativeGen::add_data_reloc` + `Target::addDataRelocDelta`，覆盖 str / str_init /

@@ -1,0 +1,1 @@
+create.mod Main::main() { create.int v = 7; if (v != 0) { do.emit::1; } else { do.emit::0; } }

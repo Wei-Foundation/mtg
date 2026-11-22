@@ -1,0 +1,3 @@
+create.mod Main::main() {
+    create.int x = 9; if (1 == 2) { x = 0; } do.emit::x;
+}

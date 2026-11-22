@@ -1,0 +1,15 @@
+// 註釋原文保護：歸回下一個位置、負數亦可以、一為有雷
+// 吾有一術、吾有一數 这些词在注释里应原样保留。
+create.mod  數學::進(int n).int {
+    return n + 1;
+}
+create.mod Main::main() {
+    create.int  甲  = 3;
+    do.emit:: 甲;
+    if ( 甲 <= 5 ) {
+        do.emit:: "甲不大於五";
+    } else {
+        do.emit:: "甲大於五";
+    }
+    do.emit:: 數學::進(甲);
+}

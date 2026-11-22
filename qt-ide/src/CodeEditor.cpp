@@ -8,6 +8,7 @@
 #include <QKeyEvent>
 #include <QListWidget>
 #include <QListWidgetItem>
+#include <QMouseEvent>
 #include <QPainter>
 #include <QSet>
 #include <QTextBlock>
@@ -15,12 +16,13 @@
 #include <QTextEdit>
 
 namespace {
-class LineNumberArea : public QWidget {
+class Gutter : public QWidget {
 public:
-    explicit LineNumberArea(CodeEditor* editor) : QWidget(editor), m_editor(editor) {}
-    QSize sizeHint() const override { return QSize(m_editor->lineNumberAreaWidth(), 0); }
+    explicit Gutter(CodeEditor* editor) : QWidget(editor), m_editor(editor) {}
+    QSize sizeHint() const override { return QSize(m_editor->gutterWidth(), 0); }
 protected:
-    void paintEvent(QPaintEvent* event) override { m_editor->lineNumberAreaPaintEvent(event); }
+    void paintEvent(QPaintEvent* event) override { m_editor->gutterPaintEvent(event); }
+    void mousePressEvent(QMouseEvent* event) override { m_editor->toggleBreakpointAtY(event->pos().y()); }
 private:
     CodeEditor* m_editor;
 };
@@ -30,16 +32,17 @@ CodeEditor::CodeEditor(QWidget* parent)
     : QPlainTextEdit(parent) {
     setLineWrapMode(QPlainTextEdit::NoWrap);
     setFrameStyle(QFrame::NoFrame);
-    QFont f("Consolas", 12);
+    // VS Code editor font: 13px Consolas, 4-space tab.
+    QFont f("Consolas", 10);
     f.setStyleHint(QFont::Monospace);
     setFont(f);
     setTabStopDistance(4.0 * QFontMetrics(f).horizontalAdvance(QLatin1Char(' ')));
 
-    m_lineNumberArea = new LineNumberArea(this);
+    m_gutter = new Gutter(this);
     m_highlighter = new WeiHighlighter(document());
 
-    connect(this, &QPlainTextEdit::blockCountChanged, this, &CodeEditor::updateLineNumberAreaWidth);
-    connect(this, &QPlainTextEdit::updateRequest, this, &CodeEditor::updateLineNumberArea);
+    connect(this, &QPlainTextEdit::blockCountChanged, this, &CodeEditor::updateGutterWidth);
+    connect(this, &QPlainTextEdit::updateRequest, this, &CodeEditor::updateGutter);
     connect(this, &QPlainTextEdit::cursorPositionChanged, this, &CodeEditor::onCursorPositionChanged);
 
     m_popup = new QListWidget();
@@ -52,19 +55,18 @@ CodeEditor::CodeEditor(QWidget* parent)
         applyCompletion();
     });
 
-    updateLineNumberAreaWidth(0);
+    updateGutterWidth(0);
     highlightCurrentLine();
 }
 
-CodeEditor::~CodeEditor() {
-    delete m_popup;
-}
+CodeEditor::~CodeEditor() { delete m_popup; }
 
 void CodeEditor::setDark(bool dark) {
     m_dark = dark;
     m_highlighter->setDark(dark);
     highlightCurrentLine();
-    m_lineNumberArea->update();
+    m_gutter->update();
+    update();
 }
 
 void CodeEditor::setFontSize(int pointSize) {
@@ -72,13 +74,13 @@ void CodeEditor::setFontSize(int pointSize) {
     f.setPointSize(pointSize);
     setFont(f);
     setTabStopDistance(4.0 * QFontMetrics(f).horizontalAdvance(QLatin1Char(' ')));
-    updateLineNumberAreaWidth(blockCount());
+    updateGutterWidth(blockCount());
 }
 
 void CodeEditor::setDiagnostics(const QVector<wei::Diagnostic>& diags) {
     m_diagnostics = diags;
     highlightCurrentLine();
-    m_lineNumberArea->update();
+    m_gutter->update();
 }
 
 void CodeEditor::jumpTo(int line, int col) {
@@ -91,35 +93,64 @@ void CodeEditor::jumpTo(int line, int col) {
     setFocus();
 }
 
-int CodeEditor::lineNumberAreaWidth() const {
+int CodeEditor::gutterWidth() const {
     int digits = 1;
     int max = qMax(1, blockCount());
     while (max >= 10) { max /= 10; ++digits; }
-    return 18 + fontMetrics().horizontalAdvance(QLatin1Char('9')) * digits + 12;
+    // breakpoint glyph + line number + padding
+    return 16 + fontMetrics().horizontalAdvance(QLatin1Char('9')) * digits + 16;
 }
 
-void CodeEditor::updateLineNumberAreaWidth(int) {
-    setViewportMargins(lineNumberAreaWidth(), 0, 0, 0);
-}
+void CodeEditor::updateGutterWidth(int) { setViewportMargins(gutterWidth(), 0, 0, 0); }
 
-void CodeEditor::updateLineNumberArea(const QRect& rect, int dy) {
-    if (dy) m_lineNumberArea->scroll(0, dy);
-    else m_lineNumberArea->update(0, rect.y(), m_lineNumberArea->width(), rect.height());
-    if (rect.contains(viewport()->rect().center())) updateLineNumberAreaWidth(0);
+void CodeEditor::updateGutter(const QRect& rect, int dy) {
+    if (dy) m_gutter->scroll(0, dy);
+    else m_gutter->update(0, rect.y(), m_gutter->width(), rect.height());
+    if (rect.contains(viewport()->rect().center())) updateGutterWidth(0);
 }
 
 void CodeEditor::resizeEvent(QResizeEvent* event) {
     QPlainTextEdit::resizeEvent(event);
     const QRect cr = contentsRect();
-    m_lineNumberArea->setGeometry(QRect(cr.left(), cr.top(), lineNumberAreaWidth(), cr.height()));
+    m_gutter->setGeometry(QRect(cr.left(), cr.top(), gutterWidth(), cr.height()));
 }
 
-void CodeEditor::lineNumberAreaPaintEvent(QPaintEvent* event) {
-    QPainter painter(m_lineNumberArea);
-    painter.fillRect(event->rect(), m_dark ? QColor("#151a23") : QColor("#fafbfe"));
-    painter.setPen(QColor(m_dark ? "#2c3444" : "#e3e7f0"));
-    painter.drawLine(m_lineNumberArea->width() - 1, event->rect().top(),
-                     m_lineNumberArea->width() - 1, event->rect().bottom());
+void CodeEditor::paintEvent(QPaintEvent* event) {
+    QPlainTextEdit::paintEvent(event);
+    QPainter painter(viewport());
+    drawIndentGuides(painter);
+}
+
+void CodeEditor::drawIndentGuides(QPainter& painter) {
+    // Subtle vertical indent guides, like VS Code's editorIndentGuide.
+    const qreal tab = tabStopDistance();
+    painter.setPen(QPen(QColor(m_dark ? "#404040" : "#d3d3d3"), 1, Qt::SolidLine));
+    const int lineH = fontMetrics().height();
+    const QRect viewportRect = viewport()->rect();
+
+    QTextBlock block = firstVisibleBlock();
+    while (block.isValid()) {
+        const QRectF geo = blockBoundingGeometry(block).translated(contentOffset());
+        if (geo.top() > viewportRect.bottom()) break;
+        if (block.isVisible() && geo.bottom() >= viewportRect.top()) {
+            const int y = static_cast<int>(geo.top());
+            const QString text = block.text();
+            int spaces = 0;
+            while (spaces < text.size() && text.at(spaces) == QLatin1Char(' ')) ++spaces;
+            const int levels = spaces / 4;
+            for (int l = 1; l <= levels; ++l) {
+                const int x = static_cast<int>(l * tab) - 1;
+                painter.drawLine(x, y, x, y + lineH);
+            }
+        }
+        block = block.next();
+    }
+}
+
+void CodeEditor::gutterPaintEvent(QPaintEvent* event) {
+    QPainter painter(m_gutter);
+    // VS Code gutter background matches editor (#1e1e1e / #ffffff)
+    painter.fillRect(event->rect(), QColor(m_dark ? "#1e1e1e" : "#ffffff"));
 
     QSet<int> errorLines;
     for (const auto& d : m_diagnostics) if (d.line > 0) errorLines.insert(d.line);
@@ -133,19 +164,32 @@ void CodeEditor::lineNumberAreaPaintEvent(QPaintEvent* event) {
     while (block.isValid() && top <= event->rect().bottom()) {
         if (block.isVisible() && bottom >= event->rect().top()) {
             const int number = blockNumber + 1;
-            const bool bad = errorLines.contains(number);
-            painter.setPen(bad ? QColor("#d33d4c")
-                               : (number == current ? QColor(m_dark ? "#e4e9f4" : "#1c2333")
-                                                    : QColor(m_dark ? "#6e7a91" : "#9aa3b5")));
-            painter.setFont(font());
-            painter.drawText(0, top, m_lineNumberArea->width() - 9,
-                             fontMetrics().height(), Qt::AlignRight, QString::number(number));
-            if (bad) {
-                painter.setBrush(QColor("#d33d4c"));
+
+            // Breakpoint glyph
+            if (m_breakpoints.contains(number)) {
+                painter.setBrush(QColor("#e51400"));
                 painter.setPen(Qt::NoPen);
-                painter.drawEllipse(5, top + (fontMetrics().height() - 5) / 2, 5, 5);
-                painter.setPen(QColor("#d33d4c"));
+                painter.drawEllipse(5, top + (fontMetrics().height() - 8) / 2, 8, 8);
             }
+
+            // Current debug line arrow
+            if (number == m_debugLine) {
+                painter.setPen(QColor("#e5c07b"));
+                QFont arrow = font();
+                arrow.setBold(true);
+                painter.setFont(arrow);
+                painter.drawText(2, top, fontMetrics().height(), fontMetrics().height(),
+                                 Qt::AlignCenter, QStringLiteral(">"));
+                painter.setFont(font());
+            }
+
+            const bool bad = errorLines.contains(number);
+            painter.setPen(bad ? QColor("#f14c4c")
+                               : (number == current ? QColor(m_dark ? "#c6c6c6" : "#333333")
+                                                    : QColor(m_dark ? "#6e7681" : "#a0a0a0")));
+            painter.setFont(font());
+            painter.drawText(16, top, gutterWidth() - 20,
+                             fontMetrics().height(), Qt::AlignRight, QString::number(number));
         }
         block = block.next();
         top = bottom;
@@ -154,18 +198,60 @@ void CodeEditor::lineNumberAreaPaintEvent(QPaintEvent* event) {
     }
 }
 
+int CodeEditor::lineAtY(int y) const {
+    QTextBlock block = firstVisibleBlock();
+    int top = static_cast<int>(blockBoundingGeometry(block).translated(contentOffset()).top());
+    int bottom = top + static_cast<int>(blockBoundingRect(block).height());
+    int number = block.blockNumber() + 1;
+    while (block.isValid()) {
+        if (y >= top && y < bottom) return number;
+        block = block.next();
+        top = bottom;
+        bottom = top + static_cast<int>(blockBoundingRect(block).height());
+        ++number;
+    }
+    return 0;
+}
+
+void CodeEditor::toggleBreakpointAtY(int y) {
+    const int line = lineAtY(y);
+    if (line > 0) toggleBreakpoint(line);
+}
+
+void CodeEditor::toggleBreakpoint(int line) {
+    if (line <= 0) return;
+    if (m_breakpoints.contains(line)) m_breakpoints.remove(line);
+    else m_breakpoints.insert(line);
+    m_gutter->update();
+    emit breakpointsChanged();
+}
+
+void CodeEditor::setDebugLine(int line) {
+    m_debugLine = line;
+    highlightCurrentLine();
+    m_gutter->update();
+    if (line > 0) {
+        QTextBlock block = document()->findBlockByNumber(line - 1);
+        if (block.isValid()) {
+            QTextCursor cursor(block);
+            setTextCursor(cursor);
+            ensureCursorVisible();
+        }
+    }
+}
+
 void CodeEditor::onCursorPositionChanged() {
     const QTextCursor c = textCursor();
     emit cursorChanged(c.blockNumber() + 1, c.columnNumber() + 1);
     highlightCurrentLine();
-    m_lineNumberArea->update();
+    m_gutter->update();
 }
 
 void CodeEditor::highlightCurrentLine() {
     QList<QTextEdit::ExtraSelection> selections;
     if (!isReadOnly()) {
         QTextEdit::ExtraSelection sel;
-        sel.format.setBackground(QColor(m_dark ? "#212838" : "#f3f5fc"));
+        sel.format.setBackground(QColor(m_dark ? "#282828" : "#f2f2f2"));
         sel.format.setProperty(QTextFormat::FullWidthSelection, true);
         sel.cursor = textCursor();
         sel.cursor.clearSelection();
@@ -178,9 +264,21 @@ void CodeEditor::highlightCurrentLine() {
         QTextEdit::ExtraSelection err;
         err.cursor = QTextCursor(block);
         err.cursor.select(QTextCursor::LineUnderCursor);
-        err.format.setBackground(QColor(m_dark ? "#40242c" : "#fdecee"));
+        err.format.setBackground(QColor(m_dark ? "#5a1d1d" : "#fdecee"));
         err.format.setProperty(QTextFormat::FullWidthSelection, true);
         selections.append(err);
+    }
+    // Debug current line highlight
+    if (m_debugLine > 0) {
+        QTextBlock block = document()->findBlockByNumber(m_debugLine - 1);
+        if (block.isValid()) {
+            QTextEdit::ExtraSelection sel;
+            sel.cursor = QTextCursor(block);
+            sel.cursor.select(QTextCursor::LineUnderCursor);
+            sel.format.setBackground(QColor(m_dark ? "#4d3f22" : "#fff3cd"));
+            sel.format.setProperty(QTextFormat::FullWidthSelection, true);
+            selections.append(sel);
+        }
     }
     setExtraSelections(selections);
 }
@@ -222,9 +320,7 @@ void CodeEditor::showCompletion() {
     m_popup->show();
 }
 
-void CodeEditor::hideCompletion() {
-    m_popup->hide();
-}
+void CodeEditor::hideCompletion() { m_popup->hide(); }
 
 void CodeEditor::applyCompletion() {
     const int row = m_popup->currentRow();
@@ -262,6 +358,7 @@ void CodeEditor::changeIndentation(bool outdent) {
         }
     }
     c.endEditBlock();
+    update();
 }
 
 void CodeEditor::toggleComment() {
@@ -300,6 +397,7 @@ void CodeEditor::toggleComment() {
 
 void CodeEditor::keyPressEvent(QKeyEvent* event) {
     const bool ctrl = event->modifiers() & Qt::ControlModifier;
+    const bool shift = event->modifiers() & Qt::ShiftModifier;
     const int key = event->key();
 
     if (m_popup->isVisible()) {
@@ -317,12 +415,17 @@ void CodeEditor::keyPressEvent(QKeyEvent* event) {
     }
 
     if (key == Qt::Key_Tab || key == Qt::Key_Backtab) {
-        changeIndentation(key == Qt::Key_Backtab || (event->modifiers() & Qt::ShiftModifier));
+        changeIndentation(key == Qt::Key_Backtab || shift);
         return;
     }
     if (ctrl && key == Qt::Key_Space) { showCompletion(); return; }
     if (ctrl && key == Qt::Key_S) { emit saveRequested(); return; }
     if (ctrl && key == Qt::Key_Slash) { toggleComment(); return; }
+    if (ctrl && key == Qt::Key_F2) {
+        const int line = textCursor().blockNumber() + 1;
+        toggleBreakpoint(line);
+        return;
+    }
 
     if (key == Qt::Key_Return || key == Qt::Key_Enter) {
         const QString line = textCursor().block().text();
@@ -361,4 +464,8 @@ void CodeEditor::keyPressEvent(QKeyEvent* event) {
     }
 
     QPlainTextEdit::keyPressEvent(event);
+}
+
+void CodeEditor::mousePressEvent(QMouseEvent* event) {
+    QPlainTextEdit::mousePressEvent(event);
 }

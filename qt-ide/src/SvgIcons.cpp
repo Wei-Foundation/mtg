@@ -1,5 +1,7 @@
 #include "SvgIcons.h"
 
+#include "HiDPI.h"
+
 #include <QByteArray>
 #include <QPainter>
 #include <QRectF>
@@ -103,7 +105,7 @@ QPixmap pixmap(Id id, const QColor& color, int size, qreal dpr) {
 }
 
 QIcon icon(Id id, const QColor& color, int size) {
-    return QIcon(pixmap(id, color, size, 2.0));
+    return QIcon(pixmap(id, color, size, hidpi::dpr()));
 }
 
 QString logoDocument() {
@@ -143,7 +145,7 @@ QString emptyDocument(const QColor& color) {
     return s;
 }
 
-QString pipelineDocument(const QColor& accent, const QColor& muted) {
+QString pipelineDocument(const QColor& accent, const QColor& muted, const QColor& text) {
     QString s = QStringLiteral(R"SVG(
 <svg xmlns='http://www.w3.org/2000/svg' width='860' height='116' viewBox='0 0 860 116' fill='none'>
   <rect x='0' y='0' width='860' height='116' rx='12' fill='{B}' fill-opacity='.35'/>
@@ -160,8 +162,8 @@ QString pipelineDocument(const QColor& accent, const QColor& muted) {
         const QString fg = (i == 0) ? QStringLiteral("#ffffff") : a;
         s += QStringLiteral("<text x='%1' y='52' fill='%2' font-size='13' font-weight='bold'>%3</text>")
                  .arg(x).arg(fg).arg(i + 1);
-        s += QStringLiteral("<text x='%1' y='84' fill='%2'>%3</text>")
-                 .arg(x).arg(muted.name()).arg(QString::fromUtf8(stages[i]));
+        s += QStringLiteral("<text x='%1' y='84' fill='%2' fill-opacity='.82'>%3</text>")
+                 .arg(x).arg(text.name()).arg(QString::fromUtf8(stages[i]));
     }
     s += QStringLiteral("</g></svg>");
     s.replace(QStringLiteral("{B}"), accent.name());

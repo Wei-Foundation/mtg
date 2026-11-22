@@ -28,7 +28,7 @@
   {"file": "castsize.wei", "expected": "8\n7"},
   {"file": "when.wei", "expected": "big"},
   {"file": "forall.wei", "expected": "15"},
-  {"file": "generic.wei", "expected": "42"},
+  {"file": "generic.wei", "expected": "42\n7\n2.5\n9\n5\n6"},
   {"file": "input.wei", "stdin": "41\n", "expected": "42"},
   {"file": "stremit.wei", "expected": "tab\there\nline1\nline2\nA\n\nB"},
   {"file": "zh_hello.wei", "std": "zh", "expected": "你好，维语言！\n3"},
@@ -37,6 +37,10 @@
   {"file": "wy_hello.wei", "std": "wenyan", "expected": "10"},
   {"file": "wy_ctrl.wei", "std": "wenyan", "expected": "15\n過十"},
   {"file": "wy_func.wei", "std": "wenyan", "expected": "42"},
+  {"file": "wy_simplified.wei", "std": "wenyan", "expected": "3\n甲不大於五\n4"},
   {"file": "import.wei", "expected": "21"},
+  {"file": "pq_demo.wei", "expected": "5\n9\n9\n7\n5\n2\n1\n1"},
+  {"file": "pq_zh_demo.wei", "expected": "5\n9\n9\n7\n5\n2\n1\n1"},
+  {"file": "bigint_demo.wei", "expected": "13\n256"},
   {"file": "streq.wei", "expected": "1\n0"}
 ]
