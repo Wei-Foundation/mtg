@@ -4,6 +4,16 @@
 
 ## [未发布]
 
+### Added
+
+- **编译期整数范围证明引擎 `mtg ranges`（净增约 2350 行 C++）**：新增自包含
+  `src/range_engine.h`，用闭区间抽象解释证明溢出安全 / 除零 / 断言，支持
+  `assume`、`assert`、`if/else`、`while`、`for`、加宽与收窄不动点；
+  12 条 R2001..R2012 稳定规则带行列、证据与修复建议，JSON / 自检 / 规则手册
+  齐备。`src/main.cpp` 接入命令与帮助，新增纯 C++ 回归
+  `tests/range_engine_check.cpp` 与 `make range-engine-check`，README 同步。
+  本轮为无人值守自动化，遵守"编译前须明确同意"约定，**未编译、未跑测试**。
+
 ### Fixed
 
 - **自举链被 57 个「惰性保留字」长期阻塞**：`kEngKws` 里 62 个词（target /

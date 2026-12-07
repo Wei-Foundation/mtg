@@ -43,15 +43,17 @@ UN_TEST := tests/undeclared_name_check.exe
 TN_TEST := tests/type_name_check.exe
 CD_TEST := tests/contract_diagnostics_check.exe
 LN_TEST := tests/lint_engine_check.exe
+RG_TEST := tests/range_engine_check.exe
 else
 EC_TEST := tests/error_codes_check
 UN_TEST := tests/undeclared_name_check
 TN_TEST := tests/type_name_check
 CD_TEST := tests/contract_diagnostics_check
 LN_TEST := tests/lint_engine_check
+RG_TEST := tests/range_engine_check
 endif
 
-.PHONY: all check clean cli-check cli-options-check check-command-check fmt-command-check tokens-command-check outline-command-check error-codes-check undeclared-name-check type-name-check contract-diagnostics-check lint-engine-check
+.PHONY: all check clean cli-check cli-options-check check-command-check fmt-command-check tokens-command-check outline-command-check error-codes-check undeclared-name-check type-name-check contract-diagnostics-check lint-engine-check range-engine-check
 
 all: $(TARGET)
 
@@ -123,8 +125,15 @@ lint-engine-check: $(TARGET)
 	$(CXX) $(CPPFLAGS) $(CXXFLAGS) -o $(LN_TEST) tests/lint_engine_check.cpp
 	$(LN_TEST) $(RUN)
 
+# ranges 子命令：区间格运算、溢出/除零/断言证明、只读性与参数校验回归。
+# 纯 C++ 实现，不依赖 Python 或 PowerShell。
+range-engine-check: $(TARGET)
+	$(CXX) $(CPPFLAGS) $(CXXFLAGS) -o $(RG_TEST) tests/range_engine_check.cpp
+	$(RG_TEST) $(RUN)
+
 clean:
 	-@$(RM) $(LN_TEST) $(ERRNULL)
+	-@$(RM) $(RG_TEST) $(ERRNULL)
 	-@$(RM) $(EC_TEST) $(ERRNULL)
 	-@$(RM) $(CLI_TEST) $(ERRNULL)
 	-@$(RM) $(CHECK_TEST) $(ERRNULL)

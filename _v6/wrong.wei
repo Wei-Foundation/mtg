@@ -1,0 +1,7 @@
+create.mod Io::fetch(int x).int {
+    return x + 1;
+}
+create.mod Main::main() {
+    create.task t = Io::fetch(1);
+    join tt;
+}

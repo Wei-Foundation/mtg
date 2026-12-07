@@ -58,6 +58,9 @@
 #include "birt/bigint_rt.inc"
 /* 只读源码静态分析器（lint）。独立于前端/后端，不改变既有编译路径。 */
 #include "lint_engine.h"
+/* 编译期整数区间证明引擎：抽象解释 + 溢出/除零/断言诊断。
+   自包含、只读，不触碰前端/后端；通过 `mtg ranges` 暴露。 */
+#include "range_engine.h"
 #include <fstream>
 #include <functional>
 #include <iostream>
@@ -20658,6 +20661,9 @@ namespace wei::front {
 		std::printf("                            只读静态分析：25 条规则、源码内抑制、\n");
 		std::printf("                            JSON/统计输出；--list 列规则，--explain <ID>\n");
 		std::printf("                            查说明，--self-test 自检引擎\n");
+		std::printf("  mtg ranges <文件> [--json] [--widen=N] [--severity=级别]\n");
+		std::printf("                            整数区间证明：溢出 / 除零 / 断言 / 不可达分支；\n");
+		std::printf("                            --list 列规则，--explain <ID>，--self-test 自检\n");
 		std::printf("  mtg --version           版本、方言、目标与后端信息\n");
 		std::printf("  mtg --pipeline          编译流程与各步骤职责\n");
 		std::printf("  mtg --list-codes        列出全部内置错误码（--check 自检发射码与手册是否一致）\n");
@@ -38019,6 +38025,12 @@ int main(int argc, char** argv) {
 	   不触碰编译流水线，也不会生成任何文件。 */
 	if (sub == "lint") {
 		return wei_lint::run(argc, argv);
+	}
+
+	/* ranges 是编译期数值证明器：与 lint 一样只读、不生成产物，
+	   --list / --explain / --self-test 都不需要源文件，故同样前置于通用参数检查。 */
+	if (sub == "ranges") {
+		return wei_range::run(argc, argv);
 	}
 
 	/* check 必须排在通用 argc<3 检查之前：mtg check --help 是合法用法。 */

@@ -1373,6 +1373,22 @@ private:
         }
 
         std::string work = stripDeclPrefix(s);
+        std::pair<size_t, std::string> comp = findTopLevelCompound(work);
+        if (comp.first != std::string::npos) {
+            std::string lhs = trimCopy(work.substr(0, comp.first));
+            std::string rhs = trimCopy(work.substr(comp.first + 2));
+            while (!rhs.empty() && rhs.back() == ';') rhs = trimCopy(rhs.substr(0, rhs.size() - 1));
+            std::string name = lastIdentifier(lhs);
+            if (name.empty()) return nullptr;
+            bool ok = false;
+            auto e = parseExprText(name + " " + comp.second + " (" + rhs + ")", line, 1, &ok);
+            if (!ok) return nullptr;
+            auto node = Stmt::make(Stmt::Kind::Assign, line, 1);
+            node->name = name;
+            node->expr = std::move(e);
+            node->raw = original;
+            return node;
+        }
         size_t eq = findTopLevelAssign(work);
         if (eq == std::string::npos) {
             // x++ / x--
@@ -1748,10 +1764,12 @@ private:
             // 只在常数单点时有意义，区间无法从 != 中收益。
             return;
         } else if (op == "<") {
+            if (rv.val.hi.isFinite() && rv.val.hi.v == kI64Min) return;
             if (rv.val.hi.isFinite()) next = cur.meet(Interval::fromBounds(cur.lo, Bound::finite(rv.val.hi.v - 1)));
         } else if (op == "<=") {
             if (rv.val.hi.isFinite()) next = cur.meet(Interval::fromBounds(cur.lo, rv.val.hi));
         } else if (op == ">") {
+            if (rv.val.lo.isFinite() && rv.val.lo.v == kI64Max) return;
             if (rv.val.lo.isFinite()) next = cur.meet(Interval::fromBounds(Bound::finite(rv.val.lo.v + 1), cur.hi));
         } else if (op == ">=") {
             if (rv.val.lo.isFinite()) next = cur.meet(Interval::fromBounds(rv.val.lo, cur.hi));
@@ -2294,4 +2312,41 @@ inline int run(int argc, char** argv) {
             continue;
         }
         if (!a.empty() && a[0] == '-') {
-            std::printf("错误: ran
+            std::printf("错误: ranges 未知选项 '%s'\n", a.c_str());
+            return 2;
+        }
+        if (!file.empty()) {
+            std::printf("错误: ranges 只接受一个源文件，收到多余的 '%s'\n", a.c_str());
+            return 2;
+        }
+        file = a;
+    }
+
+    if (wantHelp) { printUsage(); return 0; }
+    if (wantSelfTest) return selfTest();
+    if (wantList) return listRules(json);
+    if (!explainId.empty()) return explainRule(explainId);
+    if (file.empty()) {
+        std::printf("错误: ranges 缺少源文件参数\n");
+        std::printf("示例: mtg ranges hello.wei --json\n");
+        return 2;
+    }
+
+    std::ifstream probe(file.c_str(), std::ios::binary);
+    if (!probe.good()) {
+        std::printf("错误: 无法读取源文件 '%s'\n", file.c_str());
+        return 2;
+    }
+
+    Report rep = analyzeFile(file, opts);
+    if (json) {
+        std::printf("%s\n", rep.json().c_str());
+    } else {
+        std::printf("%s", rep.text().c_str());
+    }
+    return rep.ok ? 0 : 1;
+}
+
+} // namespace wei_range
+
+#endif // MTG_RANGE_ENGINE_H
