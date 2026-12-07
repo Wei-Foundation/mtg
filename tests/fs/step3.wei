@@ -1,5 +1,0 @@
-create.mod Main::main() {
-    create.ptr.int f = __fs_open("fs_tmpdir/a.txt", "wb");
-    do.emit::f;
-    __fs_close(f);
-}

@@ -1,6 +1,0 @@
-create.mod F::g(int x) {
-    do.emit::x;
-}
-create.mod Main::main() {
-    F::g(7);
-}

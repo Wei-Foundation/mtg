@@ -1,5 +1,0 @@
-create.mod Main::main() {
-    create.int x = 0;
-    do.recv::x;
-    do.emit::x + 1;
-}

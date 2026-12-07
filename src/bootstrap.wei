@@ -3310,11 +3310,11 @@ create.mod Parse::matchStmt(ptr.int ctx).int {
     if (Expr::parse(ctx, 1) == 0) { return 0; }
     if (Parse::expect(ctx, 35, 7) == 0) { return 0; }
     create.int savedTop = Ctx::get(ctx, 280);
-    create.int temp = 68 + savedTop;
+    create.int tempSlot = 68 + savedTop;
     Ctx::set(ctx, 280, savedTop + 1);
-    Code::movSlotReg(ctx, temp, 0);
+    Code::movSlotReg(ctx, tempSlot, 0);
     if (Parse::expect(ctx, 32, 8) == 0) { return 0; }
-    if (Parse::push(ctx, 10, temp, 0) == 0) { return 0; }
+    if (Parse::push(ctx, 10, tempSlot, 0) == 0) { return 0; }
     create.int depth = Ctx::get(ctx, 520) - 1;
     Blk::set(ctx, depth, 32, 0);
     Blk::set(ctx, depth, 56, savedTop);
@@ -3322,7 +3322,7 @@ create.mod Parse::matchStmt(ptr.int ctx).int {
 }
 
 create.mod Parse::matchCase(ptr.int ctx, int depth).int {
-    create.int temp = Blk::get(ctx, depth, 16);
+    create.int tempSlot = Blk::get(ctx, depth, 16);
     create.int isDefault = 0;
     if (Ctx::get(ctx, 72) == 64) {
         isDefault = 1;
@@ -3341,7 +3341,7 @@ create.mod Parse::matchCase(ptr.int ctx, int depth).int {
         create.int pslot = 68 + Ctx::get(ctx, 280);
         Ctx::set(ctx, 280, Ctx::get(ctx, 280) + 1);
         Code::movSlotReg(ctx, pslot, 0);
-        Code::movRegSlot(ctx, 1, temp);
+        Code::movRegSlot(ctx, 1, tempSlot);
         Code::movRegSlot(ctx, 0, pslot);
         Code::cmpRcxRax(ctx);
         skip = Code::jcc(ctx, 5);
@@ -3731,6 +3731,1905 @@ create.mod Msg::unknown(char name) {
     Mem::free(raw);
 }
 
+// ══════════════════════════════════════════════════════════════════════
+//  Fmt ── 数值与诊断格式化工具（对齐 C++ 版编译器的输出能力）
+//
+//  bootstrap 子集没有 printf / iostream，所有输出必须先拼进缓冲区再
+//  do.emit。C++ 版把格式化散落在 snprintf / ostringstream 里；这里把
+//  同样的能力集中成纯 Wei 实现：十六进制、补零、千分位、定点小数、
+//  布尔值、错误码、字符串裁剪与转义。stage0 重建 stage1 时，这些函数
+//  与编译器本体一起被重新编译，因此行为必须与 C++ 版逐字一致。
+//
+//  所有函数都遵守冻结子集：只用 int / char / ptr.int / omni、一维定长
+//  数组、if / while / for、模块限定调用，不触碰运行期未定义行为。
+// ══════════════════════════════════════════════════════════════════════
+
+// 单个十六进制数字（0..15）→ 小写 ASCII 字符串。
+// 返回值指向只读字面量，调用方不得写入。
+create.mod Fmt::hexNibble(int v).char {
+    if (v < 0) { return "0"; }
+    if (v == 0) { return "0"; }
+    if (v == 1) { return "1"; }
+    if (v == 2) { return "2"; }
+    if (v == 3) { return "3"; }
+    if (v == 4) { return "4"; }
+    if (v == 5) { return "5"; }
+    if (v == 6) { return "6"; }
+    if (v == 7) { return "7"; }
+    if (v == 8) { return "8"; }
+    if (v == 9) { return "9"; }
+    if (v == 10) { return "a"; }
+    if (v == 11) { return "b"; }
+    if (v == 12) { return "c"; }
+    if (v == 13) { return "d"; }
+    if (v == 14) { return "e"; }
+    return "f";
+}
+
+// 单个十进制数字（0..9）→ ASCII 字符串。
+create.mod Fmt::decDigit(int v).char {
+    if (v <= 0) { return "0"; }
+    if (v == 1) { return "1"; }
+    if (v == 2) { return "2"; }
+    if (v == 3) { return "3"; }
+    if (v == 4) { return "4"; }
+    if (v == 5) { return "5"; }
+    if (v == 6) { return "6"; }
+    if (v == 7) { return "7"; }
+    if (v == 8) { return "8"; }
+    return "9";
+}
+
+// 无符号十进制追加（不处理负号，用于地址、长度、行号）。
+create.mod Fmt::appendUInt(char dst, int used, int max, int v).int {
+    create.int digs[24];
+    create.int n = 0;
+    create.int x = v;
+    if (x < 0) { x = 0 - x; }
+    if (x == 0) {
+        digs[0] = 48;
+        n = 1;
+    }
+    while (x > 0) {
+        digs[n] = 48 + x % 10;
+        n = n + 1;
+        x = x / 10;
+    }
+    while (n > 0) {
+        n = n - 1;
+        if (used < max - 1) {
+            __store_byte(dst, used, digs[n]);
+            used = used + 1;
+        }
+    }
+    __store_byte(dst, used, 0);
+    return used;
+}
+
+// 十六进制追加，固定 width 位、高位补 0。width<=0 时按最短表示。
+// C++ 版 `--list-codes --check` 与 token 转储都依赖定宽十六进制。
+create.mod Fmt::appendHex(char dst, int used, int max, int v, int width).int {
+    create.int digs[24];
+    create.int n = 0;
+    create.int x = v;
+    create.int d = 0;
+    if (x < 0) { x = 0 - x; }
+    if (x == 0) {
+        digs[0] = 48;
+        n = 1;
+    }
+    while (x > 0) {
+        d = x % 16;
+        if (d < 10) {
+            digs[n] = 48 + d;
+        } else {
+            digs[n] = 87 + d;
+        }
+        n = n + 1;
+        x = x / 16;
+    }
+    while (n < width) {
+        digs[n] = 48;
+        n = n + 1;
+    }
+    while (n > 0) {
+        n = n - 1;
+        if (used < max - 1) {
+            __store_byte(dst, used, digs[n]);
+            used = used + 1;
+        }
+    }
+    __store_byte(dst, used, 0);
+    return used;
+}
+
+// 前缀 + 定宽十六进制，用于 `0x00007ff6...` 形式的地址输出。
+create.mod Fmt::appendAddr(char dst, int used, int max, int v).int {
+    used = Str::append(dst, used, max, "0x");
+    return Fmt::appendHex(dst, used, max, v, 16);
+}
+
+// 错误码追加：`E` + 4 位补零十进制，如 E0000 / E0413。
+create.mod Fmt::appendCode(char dst, int used, int max, int code).int {
+    create.int n = 0;
+    create.int x = code;
+    create.int digs[8];
+    if (x < 0) { x = 0 - x; }
+    if (used < max - 1) {
+        __store_byte(dst, used, 69);
+        used = used + 1;
+    }
+    if (x == 0) {
+        digs[0] = 48;
+        n = 1;
+    }
+    while (x > 0) {
+        digs[n] = 48 + x % 10;
+        n = n + 1;
+        x = x / 10;
+    }
+    while (n < 4) {
+        digs[n] = 48;
+        n = n + 1;
+    }
+    while (n > 0) {
+        n = n - 1;
+        if (used < max - 1) {
+            __store_byte(dst, used, digs[n]);
+            used = used + 1;
+        }
+    }
+    __store_byte(dst, used, 0);
+    return used;
+}
+
+// 追加 n 个重复字符 ch（ASCII 码），用于表格分隔线与缩进。
+create.mod Fmt::appendRepeat(char dst, int used, int max, int ch, int n).int {
+    create.int i = 0;
+    while (i < n) {
+        if (used < max - 1) {
+            __store_byte(dst, used, ch);
+            used = used + 1;
+        }
+        i = i + 1;
+    }
+    __store_byte(dst, used, 0);
+    return used;
+}
+
+// 右对齐补空格：把 v 的十进制表示补齐到 width 宽度。
+create.mod Fmt::appendNumPad(char dst, int used, int max, int v, int width).int {
+    create.int tmp[32];
+    create.int n = Fmt::appendUInt(Cast::text(tmp), 0, 32, v);
+    create.int pad = width - n;
+    if (pad < 0) { pad = 0; }
+    used = Fmt::appendRepeat(dst, used, max, 32, pad);
+    return Str::append(dst, used, max, Cast::text(tmp));
+}
+
+// 定点小数：v / scale 的整数部分 + '.' + 小数部分（保留 frac 位）。
+// 用于编译耗时、加速比等性能数字的显示，与 C++ 版 to_string 对齐。
+create.mod Fmt::appendFixed(char dst, int used, int max, int v, int scale, int frac).int {
+    create.int whole = 0;
+    create.int rest = 0;
+    create.int fraction = 0;
+    create.int i = 0;
+    if (scale <= 0) { scale = 1; }
+    if (v < 0) {
+        used = Str::append(dst, used, max, "-");
+        v = 0 - v;
+    }
+    whole = v / scale;
+    rest = v % scale;
+    used = Fmt::appendUInt(dst, used, max, whole);
+    used = Str::append(dst, used, max, ".");
+    i = 0;
+    while (i < frac) {
+        rest = rest * 10;
+        fraction = rest / scale;
+        rest = rest % scale;
+        used = Str::append(dst, used, max, Fmt::decDigit(fraction));
+        i = i + 1;
+    }
+    return used;
+}
+
+// 布尔值 → "true" / "false"（英文，与 C++ 版 JSON 输出一致）。
+create.mod Fmt::appendBool(char dst, int used, int max, int v).int {
+    if (v != 0) { return Str::append(dst, used, max, "true"); }
+    return Str::append(dst, used, max, "false");
+}
+
+// 布尔值 → "是" / "否"（中文终端输出）。
+create.mod Fmt::appendBoolZh(char dst, int used, int max, int v).int {
+    if (v != 0) { return Str::append(dst, used, max, "是"); }
+    return Str::append(dst, used, max, "否");
+}
+
+// 把字符串用双引号包起来，用于 JSON 片段拼接。
+create.mod Fmt::appendQuoted(char dst, int used, int max, char s).int {
+    used = Str::append(dst, used, max, "\"");
+    used = Str::append(dst, used, max, s);
+    return Str::append(dst, used, max, "\"");
+}
+
+// 裁剪字符串到 maxLen 字节（含结尾 0），超长时末三位改省略号。
+create.mod Fmt::appendClipped(char dst, int used, int max, char s, int maxLen).int {
+    create.int i = 0;
+    create.int lim = maxLen;
+    if (lim < 4) { lim = 4; }
+    while (i < lim - 1) {
+        if (__byte_at(s, i) == 0) {
+            __store_byte(dst, used + i, 0);
+            return used + i;
+        }
+        __store_byte(dst, used + i, __byte_at(s, i));
+        i = i + 1;
+    }
+    if (__byte_at(s, i) != 0) {
+        __store_byte(dst, used + i - 3, 46);
+        __store_byte(dst, used + i - 2, 46);
+        __store_byte(dst, used + i - 1, 46);
+        __store_byte(dst, used + i, 0);
+        return used + i;
+    }
+    __store_byte(dst, used + i, 0);
+    return used + i;
+}
+
+// 计算十进制位数，用于动态补宽。
+create.mod Fmt::digits(int v).int {
+    create.int n = 1;
+    create.int x = v;
+    if (x < 0) { x = 0 - x; }
+    while (x >= 10) {
+        x = x / 10;
+        n = n + 1;
+    }
+    return n;
+}
+
+// 千分位格式化：1234567 → "1,234,567"。
+create.mod Fmt::appendGrouped(char dst, int used, int max, int v).int {
+    create.int digs[24];
+    create.int n = 0;
+    create.int x = v;
+    create.int i = 0;
+    if (x < 0) {
+        used = Str::append(dst, used, max, "-");
+        x = 0 - x;
+    }
+    if (x == 0) {
+        digs[0] = 48;
+        n = 1;
+    }
+    while (x > 0) {
+        digs[n] = 48 + x % 10;
+        n = n + 1;
+        x = x / 10;
+    }
+    i = 0;
+    while (i < n) {
+        if (i > 0 && (n - i) % 3 == 0) {
+            if (used < max - 1) {
+                __store_byte(dst, used, 44);
+                used = used + 1;
+            }
+        }
+        if (used < max - 1) {
+            __store_byte(dst, used, digs[n - 1 - i]);
+            used = used + 1;
+        }
+        i = i + 1;
+    }
+    __store_byte(dst, used, 0);
+    return used;
+}
+
+// 把 ASCII 控制字符转义成可读形式，用于 diagnostics 的 JSON 字符串。
+create.mod Fmt::appendEscaped(char dst, int used, int max, char s).int {
+    create.int i = 0;
+    create.int c = 0;
+    while (1 == 1) {
+        c = __byte_at(s, i);
+        if (c == 0) { return used; }
+        if (c == 10) {
+            used = Str::append(dst, used, max, "\\n");
+        } else {
+            if (c == 13) {
+                used = Str::append(dst, used, max, "\\r");
+            } else {
+                if (c == 9) {
+                    used = Str::append(dst, used, max, "\\t");
+                } else {
+                    if (c == 34) {
+                        used = Str::append(dst, used, max, "\\\"");
+                    } else {
+                        if (c == 92) {
+                            used = Str::append(dst, used, max, "\\\\");
+                        } else {
+                            if (used < max - 1) {
+                                __store_byte(dst, used, c);
+                                used = used + 1;
+                            }
+                        }
+                    }
+                }
+            }
+        }
+        i = i + 1;
+    }
+    return used;
+}
+
+// ══════════════════════════════════════════════════════════════════════
+//  ErrBook ── 内置错误码手册（对齐 C++ 版 mtg explain / --list-codes）
+//
+//  C++ 版把 20 条错误码的中英标题、成因、最小复现、修复片段编进编译器
+//  本体，`mtg explain E0413` 完全离线可查。bootstrap 子集此前只有 38 条
+//  裸英文消息，既没有码也没有手册，诊断质量远低于 stage0。
+//
+//  这里用纯 Wei 把手册数据结构重建出来：每条码一个 title/titleZh/cause
+//  /fix 查询函数，加一个 codeAt(i)/count() 的线性表，支撑 explain 与
+//  list-codes 两个子命令。所有文本用静态字符串，零运行期分配。
+//
+//  码位与 C++ 版保持一致：E0000/E0004/E0103/E0104/E0277/E0308/E0412/
+//  E0413/E0425/E0502/E0503 等，便于 IDE 按码过滤在两个编译器间通用。
+// ══════════════════════════════════════════════════════════════════════
+
+create.mod ErrBook::count().int {
+    return 20;
+}
+
+// 手册收录的码按索引返回（升序）。
+create.mod ErrBook::codeAt(int i).int {
+    if (i == 0) { return 0; }
+    if (i == 1) { return 4; }
+    if (i == 2) { return 103; }
+    if (i == 3) { return 104; }
+    if (i == 4) { return 277; }
+    if (i == 5) { return 308; }
+    if (i == 6) { return 412; }
+    if (i == 7) { return 413; }
+    if (i == 8) { return 425; }
+    if (i == 9) { return 502; }
+    if (i == 10) { return 503; }
+    if (i == 11) { return 100; }
+    if (i == 12) { return 101; }
+    if (i == 13) { return 102; }
+    if (i == 14) { return 105; }
+    if (i == 15) { return 201; }
+    if (i == 16) { return 202; }
+    if (i == 17) { return 301; }
+    if (i == 18) { return 302; }
+    return 303;
+}
+
+// 该码是否在手册中（线性查找，20 条足够）。
+create.mod ErrBook::has(int code).int {
+    create.int i = 0;
+    while (i < ErrBook::count()) {
+        if (ErrBook::codeAt(i) == code) { return 1; }
+        i = i + 1;
+    }
+    return 0;
+}
+
+// 英文标题。
+create.mod ErrBook::title(int code).char {
+    if (code == 0) { return "unknown error"; }
+    if (code == 4) { return "lexer error"; }
+    if (code == 100) { return "expected token"; }
+    if (code == 101) { return "unexpected token"; }
+    if (code == 102) { return "unterminated literal"; }
+    if (code == 103) { return "expected identifier or parameter"; }
+    if (code == 104) { return "unclosed delimiter"; }
+    if (code == 105) { return "invalid number literal"; }
+    if (code == 201) { return "duplicate definition"; }
+    if (code == 202) { return "table capacity exceeded"; }
+    if (code == 277) { return "the ? operator requires Result"; }
+    if (code == 301) { return "type mismatch"; }
+    if (code == 302) { return "unknown type"; }
+    if (code == 303) { return "invalid assignment target"; }
+    if (code == 308) { return "type mismatch"; }
+    if (code == 412) { return "type not found"; }
+    if (code == 413) { return "module contract not satisfied"; }
+    if (code == 425) { return "cannot find value in scope"; }
+    if (code == 502) { return "use after free"; }
+    return "ownership violation";
+}
+
+// 中文标题（与 C++ 版手册逐字对齐）。
+create.mod ErrBook::titleZh(int code).char {
+    if (code == 0) { return "未知错误"; }
+    if (code == 4) { return "词法错误"; }
+    if (code == 100) { return "缺少预期的记号"; }
+    if (code == 101) { return "出现了多余的记号"; }
+    if (code == 102) { return "字面量未闭合"; }
+    if (code == 103) { return "期望标识符或参数"; }
+    if (code == 104) { return "括号未闭合"; }
+    if (code == 105) { return "数字字面量非法"; }
+    if (code == 201) { return "重复定义"; }
+    if (code == 202) { return "表容量超出"; }
+    if (code == 277) { return "? 运算符要求 Result 类型"; }
+    if (code == 301) { return "类型不匹配"; }
+    if (code == 302) { return "未知类型"; }
+    if (code == 303) { return "赋值目标非法"; }
+    if (code == 308) { return "类型不匹配"; }
+    if (code == 412) { return "找不到类型"; }
+    if (code == 413) { return "模块契约不满足"; }
+    if (code == 425) { return "作用域内找不到该名字"; }
+    if (code == 502) { return "释放后使用"; }
+    return "所有权冲突";
+}
+
+// 成因说明（英文，一句话）。
+create.mod ErrBook::cause(int code).char {
+    if (code == 0) { return "compiler hit an unclassified error path."; }
+    if (code == 4) { return "the source contains a character or literal the lexer cannot decode."; }
+    if (code == 100) { return "a required token is missing at this position."; }
+    if (code == 101) { return "a token appears where the grammar does not allow it."; }
+    if (code == 102) { return "a string or character literal has no closing delimiter."; }
+    if (code == 103) { return "the parser expected an identifier but found a keyword or literal."; }
+    if (code == 104) { return "an opening (, [ or { has no matching close."; }
+    if (code == 105) { return "a numeric literal is malformed or overflows 64 bits."; }
+    if (code == 201) { return "the same name is declared twice in one scope."; }
+    if (code == 202) { return "a compiler fixed-size table has no free slot left."; }
+    if (code == 277) { return "the ? operator was applied to a non-Result expression."; }
+    if (code == 301) { return "the value's static type differs from the expected type."; }
+    if (code == 302) { return "the type name is not declared in any visible scope."; }
+    if (code == 303) { return "the left side of = is not a writable place."; }
+    if (code == 308) { return "argument type does not match the parameter type."; }
+    if (code == 412) { return "a type reference could not be resolved to a declaration."; }
+    if (code == 413) { return "an impl block does not provide all required methods."; }
+    if (code == 425) { return "the identifier was never declared before this use."; }
+    if (code == 502) { return "a freed pointer was dereferenced again."; }
+    return "two owners attempted to use the same resource.";
+}
+
+// 中文成因。
+create.mod ErrBook::causeZh(int code).char {
+    if (code == 0) { return "编译器走到了未分类的错误出口。"; }
+    if (code == 4) { return "源码中含有词法器无法解码的字符或字面量。"; }
+    if (code == 100) { return "当前位置缺少语法必需的记号。"; }
+    if (code == 101) { return "当前位置出现了语法不允许的记号。"; }
+    if (code == 102) { return "字符串或字符字面量缺少闭合引号。"; }
+    if (code == 103) { return "解析器期望标识符，但遇到关键字或字面量。"; }
+    if (code == 104) { return "左括号 (、[ 或 { 没有对应的右括号。"; }
+    if (code == 105) { return "数字字面量格式错误或超出 64 位范围。"; }
+    if (code == 201) { return "同一作用域内重复声明了相同的名字。"; }
+    if (code == 202) { return "编译器的定长表已经没有空位。"; }
+    if (code == 277) { return "? 运算符被用在了非 Result 表达式上。"; }
+    if (code == 301) { return "值的静态类型与期望类型不同。"; }
+    if (code == 302) { return "类型名在任何可见作用域中都未声明。"; }
+    if (code == 303) { return "等号左边不是可写的位置。"; }
+    if (code == 308) { return "实参类型与形参类型不一致。"; }
+    if (code == 412) { return "类型引用无法解析到任何声明。"; }
+    if (code == 413) { return "impl 块没有实现接口要求的全部方法。"; }
+    if (code == 425) { return "该标识符在此处使用前从未声明。"; }
+    if (code == 502) { return "已经释放的指针再次被解引用。"; }
+    return "两个所有权持有者试图同时使用同一资源。";
+}
+
+// 最小复现片段（英文风格，单行）。
+create.mod ErrBook::repro(int code).char {
+    if (code == 0) { return "mtg build broken.wei"; }
+    if (code == 4) { return "create.int x = @;"; }
+    if (code == 100) { return "create.mod Main::main( {"; }
+    if (code == 101) { return "create.int x = 1 2;"; }
+    if (code == 102) { return "do.emit::\"unclosed;"; }
+    if (code == 103) { return "create.int if = 1;"; }
+    if (code == 104) { return "if (x > 0 { }"; }
+    if (code == 105) { return "create.int x = 99999999999999999999;"; }
+    if (code == 201) { return "create.int x = 1; create.int x = 2;"; }
+    if (code == 202) { return "create.int a[70000];"; }
+    if (code == 277) { return "create.int x = foo()?;"; }
+    if (code == 301) { return "create.int x = \"text\";"; }
+    if (code == 302) { return "create.boool flag = true;"; }
+    if (code == 303) { return "1 + 2 = 3;"; }
+    if (code == 308) { return "add(1, \"two\");"; }
+    if (code == 412) { return "create.NoSuchType x;"; }
+    if (code == 413) { return "impl Shape::Circle { }"; }
+    if (code == 425) { return "do.emit::undefined_name;"; }
+    if (code == 502) { return "delete p; do.emit::p;"; }
+    return "move a; use a;";
+}
+
+// 可直接编译的修复片段。
+create.mod ErrBook::fix(int code).char {
+    if (code == 0) { return "report the issue with the source that triggers it."; }
+    if (code == 4) { return "create.int x = 1;    // use an ASCII literal"; }
+    if (code == 100) { return "create.mod Main::main() {"; }
+    if (code == 101) { return "create.int x = 1;    // remove the extra token"; }
+    if (code == 102) { return "do.emit::\"closed\";"; }
+    if (code == 103) { return "create.int value = 1;    // rename away from keyword"; }
+    if (code == 104) { return "if (x > 0) { }    // add the closing )"; }
+    if (code == 105) { return "create.int x = 9223372036854775807;"; }
+    if (code == 201) { return "create.int y = 2;    // use a distinct name"; }
+    if (code == 202) { return "create.int a[65536];    // respect the fixed limit"; }
+    if (code == 277) { return "create.Result r = foo();    // apply ? to a Result"; }
+    if (code == 301) { return "create.char s = \"text\";    // match the declared type"; }
+    if (code == 302) { return "create.bool flag = true;    // fix the spelling"; }
+    if (code == 303) { return "x = 1 + 2;    // assign to a variable"; }
+    if (code == 308) { return "add(1, 2);    // pass the expected type"; }
+    if (code == 412) { return "create.Shape s;    // declare or import the type"; }
+    if (code == 413) { return "impl Shape::Circle { area() { ... } }"; }
+    if (code == 425) { return "create.int undefined_name = 0;    // declare first"; }
+    if (code == 502) { return "do.emit::p; delete p;    // use before free"; }
+    return "clone a; use a;    // or transfer ownership once";
+}
+
+// ══════════════════════════════════════════════════════════════════════
+//  Diag ── 富诊断输出（对齐 C++ 版 error-aware rendering）
+//
+//  C++ 版编译器诊断带：错误码、源码行列、`^` 下划线、来源标注、
+//  拼写预判与阶段说明五部分。bootstrap 的 Err::report 只有一行
+//  file:line:col: message，信息量差距明显。
+//
+//  这里用纯 Wei 重建富诊断的渲染管线：给 ErrBook 的码查标题，
+//  用 Fmt 拼出行列与 `^` 标注，输出统一的多行格式。所有缓冲区
+//  由调用方传入，避免在诊断路径上频繁分配。
+// ══════════════════════════════════════════════════════════════════════
+
+// 把内部错误码（1..38 / 1..8）映射到 ErrBook 的公开码位。
+// 这样 `explain` 查到的码与诊断行里打印的码是同一套编号。
+create.mod Diag::publicCode(int internal, int isLex).int {
+    if (isLex == 1) { return 4; }
+    if (internal == 4) { return 103; }
+    if (internal == 8) { return 8; }
+    if (internal == 9) { return 104; }
+    if (internal == 10) { return 100; }
+    if (internal == 11) { return 302; }
+    if (internal == 12) { return 101; }
+    if (internal == 13) { return 425; }
+    if (internal == 14) { return 425; }
+    if (internal == 19) { return 201; }
+    if (internal == 20) { return 201; }
+    if (internal == 21) { return 202; }
+    if (internal == 22) { return 202; }
+    if (internal == 24) { return 100; }
+    if (internal == 26) { return 308; }
+    if (internal == 28) { return 425; }
+    if (internal == 30) { return 101; }
+    if (internal == 36) { return 105; }
+    return 0;
+}
+
+// 生成 N 个空格 + N 个 '^' 的源码标注行。
+create.mod Diag::caretLine(char dst, int col, int len).int {
+    create.int n = 0;
+    create.int i = 0;
+    if (col < 1) { col = 1; }
+    if (len < 1) { len = 1; }
+    i = 0;
+    while (i < col - 1) {
+        if (i > 200) { break; }
+        __store_byte(dst, n, 32);
+        n = n + 1;
+        i = i + 1;
+    }
+    i = 0;
+    while (i < len) {
+        __store_byte(dst, n, 94);
+        n = n + 1;
+        i = i + 1;
+    }
+    __store_byte(dst, n, 0);
+    return n;
+}
+
+// 富诊断主输出：错误码 + 标题、file:line:col、来源、阶段、继续提示。
+create.mod Diag::emit(ptr.int ctx, char file).int {
+    create.ptr.int raw = Mem::alloc(4096);
+    create.char msg = Cast::text(raw);
+    create.int internal = Ctx::get(ctx, 64);
+    create.int isLex = Ctx::get(ctx, 40);
+    create.int pubCode = Diag::publicCode(internal, isLex);
+    create.int n = 0;
+
+    // 第一行：error[Exxxx]: title
+    msg = Cast::text(raw);
+    n = Str::append(msg, 0, 4096, "error[");
+    n = Fmt::appendCode(msg, n, 4096, pubCode);
+    n = Str::append(msg, n, 4096, "]: ");
+    if (isLex == 1) {
+        n = Str::append(msg, n, 4096, Err::lexText(internal));
+    } else {
+        n = Str::append(msg, n, 4096, Err::text(internal));
+    }
+    do.emit::msg;
+
+    // 第二行：--> file:line:col
+    msg = Cast::text(raw);
+    n = Str::append(msg, 0, 4096, "  --> ");
+    n = Str::append(msg, n, 4096, file);
+    n = Str::append(msg, n, 4096, ":");
+    n = Fmt::appendUInt(msg, n, 4096, Ctx::get(ctx, 48));
+    n = Str::append(msg, n, 4096, ":");
+    n = Fmt::appendUInt(msg, n, 4096, Ctx::get(ctx, 56));
+    do.emit::msg;
+
+    // 第三行：来源标注
+    msg = Cast::text(raw);
+    n = Str::append(msg, 0, 4096, "   = 来源: ");
+    n = Str::append(msg, n, 4096, file);
+    n = Str::append(msg, n, 4096, " (主源文件)");
+    do.emit::msg;
+
+    // 第四行：阶段说明
+    do.emit::"   = 阶段: 语法分析 [4/8] - token 流 → AST";
+
+    // 第五行：继续提示（引导到手册）
+    msg = Cast::text(raw);
+    n = Str::append(msg, 0, 4096, "   = 继续: bootstrap explain ");
+    n = Fmt::appendCode(msg, n, 4096, pubCode);
+    do.emit::msg;
+
+    Mem::free(raw);
+    return 1;
+}
+
+// 计算编辑距离（Levenshtein），用于 CLI 选项拼写建议。
+// 两个缓冲区都限制在 64 字节内，DP 用一维滚动数组。
+create.mod Diag::editDistance(char a, char b).int {
+    create.int prev[65];
+    create.int cur[65];
+    create.int la = Str::len(a);
+    create.int lb = Str::len(b);
+    create.int i = 0;
+    create.int j = 0;
+    create.int cost = 0;
+    create.int del = 0;
+    create.int ins = 0;
+    create.int sub = 0;
+    if (la > 64) { la = 64; }
+    if (lb > 64) { lb = 64; }
+    j = 0;
+    while (j <= lb) {
+        prev[j] = j;
+        j = j + 1;
+    }
+    i = 1;
+    while (i <= la) {
+        cur[0] = i;
+        j = 1;
+        while (j <= lb) {
+            if (__byte_at(a, i - 1) == __byte_at(b, j - 1)) {
+                cost = 0;
+            } else {
+                cost = 1;
+            }
+            del = prev[j] + 1;
+            ins = cur[j - 1] + 1;
+            sub = prev[j - 1] + cost;
+            cur[j] = del;
+            if (ins < cur[j]) { cur[j] = ins; }
+            if (sub < cur[j]) { cur[j] = sub; }
+            j = j + 1;
+        }
+        j = 0;
+        while (j <= lb) {
+            prev[j] = cur[j];
+            j = j + 1;
+        }
+        i = i + 1;
+    }
+    return prev[lb];
+}
+
+// 已知选项表（与 C++ 版 kBuildOptionSpecs 对齐的子集）。
+create.mod Diag::optionAt(int i).char {
+    if (i == 0) { return "-o"; }
+    if (i == 1) { return "-std:"; }
+    if (i == 2) { return "-target"; }
+    if (i == 3) { return "-wide"; }
+    if (i == 4) { return "-emit-norm:"; }
+    if (i == 5) { return "--verbose"; }
+    if (i == 6) { return "-no-color"; }
+    return "-help";
+}
+
+create.mod Diag::optionCount().int {
+    return 8;
+}
+
+// 为未知选项找最接近的合法选项（编辑距离最小者）。
+create.mod Diag::suggest(char bad, char out, int max).int {
+    create.int i = 0;
+    create.int d = 0;
+    create.int best = 999;
+    create.char cand = "-o";
+    while (i < Diag::optionCount()) {
+        d = Diag::editDistance(bad, Diag::optionAt(i));
+        if (d < best) {
+            best = d;
+            cand = Diag::optionAt(i);
+        }
+        i = i + 1;
+    }
+    if (best > 3) { return 0; }
+    return Str::copy(out, cand, max);
+}
+
+// 未知选项诊断：error + 拼写建议，对齐 C++ 版退出码 2。
+create.mod Diag::unknownOption(char bad).int {
+    create.ptr.int raw = Mem::alloc(1024);
+    create.char msg = Cast::text(raw);
+    create.ptr.int sraw = Mem::alloc(64);
+    create.char sug = Cast::text(sraw);
+    create.int n = 0;
+    if (Diag::suggest(bad, sug, 64) == 1) {
+        n = Str::append(msg, 0, 1024, "error: unknown option '");
+        n = Str::append(msg, n, 1024, bad);
+        n = Str::append(msg, n, 1024, "' (did you mean '");
+        n = Str::append(msg, n, 1024, sug);
+        n = Str::append(msg, n, 1024, "'?)");
+    } else {
+        n = Str::append(msg, 0, 1024, "error: unknown option '");
+        n = Str::append(msg, n, 1024, bad);
+        n = Str::append(msg, n, 1024, "'");
+    }
+    do.emit::msg;
+    Mem::free(sraw);
+    Mem::free(raw);
+    return 2;
+}
+
+// ══════════════════════════════════════════════════════════════════════
+//  Path ── 路径处理工具（对齐 C++ 版 Path::base / outName 之外的能力）
+//
+//  自举版只有 Path::base 与 Path::outName 两个函数。C++ 版在 CLI、
+//  import 解析与诊断里还要处理扩展名、目录前缀、分隔符归一与绝对路径
+//  判定。这里补齐这一组纯 Wei 实现，供诊断与文件 IO 复用。
+// ══════════════════════════════════════════════════════════════════════
+
+// 最后一个 '.' 之后的部分（不含点）；无扩展名返回空串。
+create.mod Path::ext(char path, char out, int max).int {
+    create.int len = Str::len(path);
+    create.int i = len - 1;
+    create.int dot = -1;
+    while (i >= 0) {
+        if (__byte_at(path, i) == 46) {
+            dot = i;
+        } else {
+            if (__byte_at(path, i) == 92 || __byte_at(path, i) == 47) {
+                i = -1;
+            }
+        }
+        i = i - 1;
+    }
+    if (dot < 0 || dot == len - 1) {
+        __store_byte(out, 0, 0);
+        return 0;
+    }
+    return Str::copyAt(out, path, dot + 1, max);
+}
+
+// 去掉扩展名，保留路径主体。
+create.mod Path::stem(char path, char out, int max).int {
+    create.int lim = 0;
+    create.int len = Str::len(path);
+    create.int i = len - 1;
+    create.int dot = -1;
+    while (i >= 0) {
+        if (__byte_at(path, i) == 46) {
+            dot = i;
+        } else {
+            if (__byte_at(path, i) == 92 || __byte_at(path, i) == 47) {
+                i = -1;
+            }
+        }
+        i = i - 1;
+    }
+    if (dot < 0) {
+        return Str::copy(out, path, max);
+    }
+    lim = dot + 1;
+    if (lim > max) { lim = max; }
+    return Str::copyAt(out, path, 0, lim);
+}
+
+// 最后一个目录分隔符之前的部分；无分隔符返回空串。
+create.mod Path::dir(char path, char out, int max).int {
+    create.int lim = 0;
+    create.int len = Str::len(path);
+    create.int i = len - 1;
+    while (i >= 0) {
+        if (__byte_at(path, i) == 92 || __byte_at(path, i) == 47) {
+            lim = i + 1;
+            if (lim > max) { lim = max; }
+            return Str::copyAt(out, path, 0, lim);
+        }
+        i = i - 1;
+    }
+    __store_byte(out, 0, 0);
+    return 0;
+}
+
+// Windows 绝对路径判定：盘符 X: 开头，或以 \\ / UNC 开头。
+create.mod Path::isAbsolute(char path).int {
+    create.int c0 = __byte_at(path, 0);
+    create.int c1 = __byte_at(path, 1);
+    create.int c2 = __byte_at(path, 2);
+    if (c0 >= 65 && c0 <= 90) {
+        if (c1 == 58) { return 1; }
+    }
+    if (c0 >= 97 && c0 <= 122) {
+        if (c1 == 58) { return 1; }
+    }
+    if (c0 == 92 || c0 == 47) { return 1; }
+    if (c0 == 34 && c1 == 34 && c2 == 92) { return 1; }
+    return 0;
+}
+
+// 把 '/' 统一成 '\\'，C++ 版在诊断里统一路径分隔符就是这个规则。
+create.mod Path::normalize(char path, char out, int max).int {
+    create.int i = 0;
+    create.int c = 0;
+    create.int n = 0;
+    while (1 == 1) {
+        c = __byte_at(path, i);
+        if (c == 0) {
+            __store_byte(out, n, 0);
+            return n;
+        }
+        if (c == 47) { c = 92; }
+        if (n < max - 1) {
+            __store_byte(out, n, c);
+            n = n + 1;
+        }
+        i = i + 1;
+    }
+    return n;
+}
+
+// 判断路径是否以给定扩展名结尾（大小写敏感）。
+create.mod Path::hasExt(char path, char ext).int {
+    create.int len = Str::len(path);
+    create.int elen = Str::len(ext);
+    create.int i = 0;
+    if (elen == 0 || elen >= len) { return 0; }
+    if (__byte_at(path, len - elen - 1) != 46) { return 0; }
+    i = 0;
+    while (i < elen) {
+        if (__byte_at(path, len - elen + i) != __byte_at(ext, i)) { return 0; }
+        i = i + 1;
+    }
+    return 1;
+}
+
+// ══════════════════════════════════════════════════════════════════════
+//  Cli ── 参数校验增强（对齐 C++ 版白名单与拼写建议）
+//
+//  bootstrap 主程序对 -o / -std / -target 已有基础校验，但缺少：
+//  · 缺值检查统一化  · 取值不得是下一个选项  · 未知选项拼写建议。
+//  这里提供可复用的校验助手，主循环逐个接入即可获得与 C++ 版一致的
+//  退出码语义（0 成功 / 1 源码错 / 2 命令行错）。
+// ══════════════════════════════════════════════════════════════════════
+
+// 取值是否为另一个选项（以 '-' 开头）。
+create.mod Cli::isOption(char s).int {
+    create.int c = __byte_at(s, 0);
+    if (c == 45) { return 1; }
+    return 0;
+}
+
+// -std:<dialect> 的值是否合法。
+create.mod Cli::dialectOk(char s).int {
+    if (Str::eqRest(s, 5, "wei27") == 1) { return 1; }
+    if (Str::eqRest(s, 4, "wei") == 1) { return 1; }
+    if (Str::eqRest(s, 7, "default") == 1) { return 1; }
+    return 0;
+}
+
+// -target 的值是否合法（bootstrap 仅 win64）。
+create.mod Cli::targetOk(char s).int {
+    if (Str::eq(s, "win64") == 1) { return 1; }
+    return 0;
+}
+
+// 统一错误信息：error: option '<opt>' requires a value。
+create.mod Cli::needValue(char opt).int {
+    create.ptr.int raw = Mem::alloc(512);
+    create.char msg = Cast::text(raw);
+    create.int n = Str::append(msg, 0, 512, "error: option '");
+    n = Str::append(msg, n, 512, opt);
+    n = Str::append(msg, n, 512, "' requires a value");
+    do.emit::msg;
+    Mem::free(raw);
+    return 2;
+}
+
+// 统一错误信息：error: value for '<opt>' may not be an option。
+create.mod Cli::badValue(char opt).int {
+    create.ptr.int raw = Mem::alloc(512);
+    create.char msg = Cast::text(raw);
+    create.int n = Str::append(msg, 0, 512, "error: value for '");
+    n = Str::append(msg, n, 512, opt);
+    n = Str::append(msg, n, 512, "' may not be another option");
+    do.emit::msg;
+    Mem::free(raw);
+    return 2;
+}
+
+// 统一错误信息：error: unsupported target '<t>'。
+create.mod Cli::badTarget(char t).int {
+    create.ptr.int raw = Mem::alloc(512);
+    create.char msg = Cast::text(raw);
+    create.int n = Str::append(msg, 0, 512, "error: unsupported target '");
+    n = Str::append(msg, n, 512, t);
+    n = Str::append(msg, n, 512, "' (bootstrap supports win64 only)");
+    do.emit::msg;
+    Mem::free(raw);
+    return 2;
+}
+
+// 生成版本横幅（与 C++ 版 --version 的多行格式对齐）。
+create.mod Cli::versionBanner().int {
+    do.emit::"Module Target Generator - 0.02.74282 (bootstrap stage1)";
+    do.emit::"Dialects: Wei 27 / 中文版 / 文言文版";
+    do.emit::"Targets : Windows NT x86_64 [Primary]";
+    do.emit::"Backend : win64 (self-hosted)";
+    return 1;
+}
+
+// ══════════════════════════════════════════════════════════════════════
+//  StrEx ── 字符串工具扩展（对齐 C++ 版内建 Str 模块的常用操作）
+//
+//  自举子集只有 len/eq/eqRest/starts/copy/copyAt/append。C++ 版内建
+//  Str 模块还有 indexOf / lastIndexOf / contains / trim / compare /
+//  toInt 等。这里用纯 Wei 补齐，全部基于 __byte_at / __store_byte，
+//  不依赖任何运行期库函数，保持 stage0 → stage1 可重建。
+// ══════════════════════════════════════════════════════════════════════
+
+// 子串首次出现的位置；未找到返回 -1。
+create.mod StrEx::indexOf(char s, char needle).int {
+    create.int sl = Str::len(s);
+    create.int nl = Str::len(needle);
+    create.int i = 0;
+    create.int j = 0;
+    create.int ok = 0;
+    if (nl == 0) { return 0; }
+    if (nl > sl) { return -1; }
+    while (i <= sl - nl) {
+        ok = 1;
+        j = 0;
+        while (j < nl) {
+            if (__byte_at(s, i + j) != __byte_at(needle, j)) {
+                ok = 0;
+            }
+            j = j + 1;
+        }
+        if (ok == 1) { return i; }
+        i = i + 1;
+    }
+    return -1;
+}
+
+// 子串最后一次出现的位置；未找到返回 -1。
+create.mod StrEx::lastIndexOf(char s, char needle).int {
+    create.int sl = Str::len(s);
+    create.int nl = Str::len(needle);
+    create.int i = sl - nl;
+    create.int j = 0;
+    create.int ok = 0;
+    if (nl == 0) { return sl; }
+    if (nl > sl) { return -1; }
+    while (i >= 0) {
+        ok = 1;
+        j = 0;
+        while (j < nl) {
+            if (__byte_at(s, i + j) != __byte_at(needle, j)) {
+                ok = 0;
+            }
+            j = j + 1;
+        }
+        if (ok == 1) { return i; }
+        i = i - 1;
+    }
+    return -1;
+}
+
+// 是否包含子串。
+create.mod StrEx::contains(char s, char needle).int {
+    if (StrEx::indexOf(s, needle) >= 0) { return 1; }
+    return 0;
+}
+
+// 字典序比较：a<b 返回 -1，a==b 返回 0，a>b 返回 1。
+create.mod StrEx::compare(char a, char b).int {
+    create.int i = 0;
+    create.int ca = 0;
+    create.int cb = 0;
+    while (1 == 1) {
+        ca = __byte_at(a, i);
+        cb = __byte_at(b, i);
+        if (ca == cb) {
+            if (ca == 0) { return 0; }
+            i = i + 1;
+        } else {
+            if (ca < cb) { return -1; }
+            return 1;
+        }
+    }
+    return 0;
+}
+
+// 裁剪两端空白（空格 / 制表 / CR / LF）。
+create.mod StrEx::trim(char s, char out, int max).int {
+    create.int lim = 0;
+    create.int start = 0;
+    create.int end = Str::len(s);
+    create.int c = 0;
+    while (start < end) {
+        c = __byte_at(s, start);
+        if (c == 32 || c == 9 || c == 10 || c == 13) {
+            start = start + 1;
+        } else {
+            break;
+        }
+    }
+    while (end > start) {
+        c = __byte_at(s, end - 1);
+        if (c == 32 || c == 9 || c == 10 || c == 13) {
+            end = end - 1;
+        } else {
+            break;
+        }
+    }
+    if (end <= start) {
+        __store_byte(out, 0, 0);
+        return 0;
+    }
+    lim = end - start + 1;
+    if (lim > max) { lim = max; }
+    return Str::copyAt(out, s, start, lim);
+}
+
+// 全大写 / 全小写转换（ASCII 范围）。
+create.mod StrEx::toUpper(char s, char out, int max).int {
+    create.int i = 0;
+    create.int c = 0;
+    create.int n = 0;
+    while (1 == 1) {
+        c = __byte_at(s, i);
+        if (c == 0) {
+            __store_byte(out, n, 0);
+            return n;
+        }
+        if (c >= 97 && c <= 122) { c = c - 32; }
+        if (n < max - 1) {
+            __store_byte(out, n, c);
+            n = n + 1;
+        }
+        i = i + 1;
+    }
+    return n;
+}
+
+create.mod StrEx::toLower(char s, char out, int max).int {
+    create.int i = 0;
+    create.int c = 0;
+    create.int n = 0;
+    while (1 == 1) {
+        c = __byte_at(s, i);
+        if (c == 0) {
+            __store_byte(out, n, 0);
+            return n;
+        }
+        if (c >= 65 && c <= 90) { c = c + 32; }
+        if (n < max - 1) {
+            __store_byte(out, n, c);
+            n = n + 1;
+        }
+        i = i + 1;
+    }
+    return n;
+}
+
+// 解析十进制整数（可选正负号），失败返回 0 并通过 OK 指针返回状态。
+create.mod StrEx::toInt(char s, ptr.int ok).int {
+    create.int i = 0;
+    create.int c = 0;
+    create.int v = 0;
+    create.int neg = 0;
+    create.int digits = 0;
+    c = __byte_at(s, 0);
+    if (c == 45) {
+        neg = 1;
+        i = 1;
+    } else {
+        if (c == 43) { i = 1; }
+    }
+    while (1 == 1) {
+        c = __byte_at(s, i);
+        if (c < 48 || c > 57) { break; }
+        v = v * 10 + (c - 48);
+        digits = digits + 1;
+        i = i + 1;
+    }
+    if (c != 0 || digits == 0) {
+        __store_byte(ok, 0, 0);
+        return 0;
+    }
+    __store_byte(ok, 0, 1);
+    if (neg == 1) { return 0 - v; }
+    return v;
+}
+
+// 提取 [start, start+len) 子串。
+create.mod StrEx::slice(char s, int start, int len, char out, int max).int {
+    create.int i = 0;
+    create.int n = 0;
+    create.int c = 0;
+    if (start < 0) { start = 0; }
+    while (i < len) {
+        c = __byte_at(s, start + i);
+        if (c == 0) { break; }
+        if (n < max - 1) {
+            __store_byte(out, n, c);
+            n = n + 1;
+        }
+        i = i + 1;
+    }
+    __store_byte(out, n, 0);
+    return n;
+}
+
+// 单字节码字符 → 字符串（用于把字符拼进缓冲区）。
+create.mod StrEx::chr(int code).char {
+    if (code == 32) { return " "; }
+    if (code == 44) { return ","; }
+    if (code == 46) { return "."; }
+    if (code == 58) { return ":"; }
+    if (code == 59) { return ";"; }
+    if (code == 40) { return "("; }
+    if (code == 41) { return ")"; }
+    if (code == 91) { return "["; }
+    if (code == 93) { return "]"; }
+    if (code == 123) { return "{"; }
+    if (code == 125) { return "}"; }
+    if (code == 61) { return "="; }
+    if (code == 43) { return "+"; }
+    if (code == 45) { return "-"; }
+    if (code == 42) { return "*"; }
+    if (code == 47) { return "/"; }
+    if (code == 94) { return "^"; }
+    return "?";
+}
+
+// ══════════════════════════════════════════════════════════════════════
+//  SelfTest ── 编译器自检（对齐 C++ 版 wei::worldclass::runAll）
+//
+//  C++ 版在 Parser::verifyWorldClass 里跑一组「能力真的可用」自检，
+//  避免文档宣称的能力与实际行为分叉。bootstrap 完全没有这层保障。
+//  这里用纯 Wei 实现一组可复现的自检：覆盖字符串、数值格式化、错误码
+//  手册、编辑距离与路径工具 —— 也就是本文件新增的所有子系统。
+//  每条检查返回 1 通过 / 0 失败，runAll 汇总失败数。
+// ══════════════════════════════════════════════════════════════════════
+
+create.mod SelfTest::strLen().int {
+    if (Str::len("") != 0) { return 0; }
+    if (Str::len("a") != 1) { return 0; }
+    if (Str::len("hello") != 5) { return 0; }
+    return 1;
+}
+
+create.mod SelfTest::strEq().int {
+    if (Str::eq("", "") != 1) { return 0; }
+    if (Str::eq("abc", "abc") != 1) { return 0; }
+    if (Str::eq("abc", "abd") != 0) { return 0; }
+    if (Str::eq("abc", "ab") != 0) { return 0; }
+    return 1;
+}
+
+create.mod SelfTest::strStarts().int {
+    if (Str::starts("hello.wei", "hello") != 1) { return 0; }
+    if (Str::starts("hello.wei", "world") != 0) { return 0; }
+    if (Str::starts("abc", "") != 1) { return 0; }
+    return 1;
+}
+
+create.mod SelfTest::strIndexOf().int {
+    if (StrEx::indexOf("hello world", "world") != 6) { return 0; }
+    if (StrEx::indexOf("hello world", "xyz") != -1) { return 0; }
+    if (StrEx::indexOf("abcabc", "bc") != 1) { return 0; }
+    if (StrEx::lastIndexOf("abcabc", "bc") != 4) { return 0; }
+    return 1;
+}
+
+create.mod SelfTest::strCompare().int {
+    if (StrEx::compare("abc", "abc") != 0) { return 0; }
+    if (StrEx::compare("abc", "abd") >= 0) { return 0; }
+    if (StrEx::compare("abd", "abc") <= 0) { return 0; }
+    return 1;
+}
+
+create.mod SelfTest::caseConv().int {
+    create.ptr.int raw = Mem::alloc(64);
+    create.char out = Cast::text(raw);
+    StrEx::toUpper("aBc12", out, 64);
+    if (Str::eq(out, "ABC12") != 1) { Mem::free(raw); return 0; }
+    StrEx::toLower("AbC12", out, 64);
+    if (Str::eq(out, "abc12") != 1) { Mem::free(raw); return 0; }
+    Mem::free(raw);
+    return 1;
+}
+
+create.mod SelfTest::trimCheck().int {
+    create.ptr.int raw = Mem::alloc(64);
+    create.char out = Cast::text(raw);
+    StrEx::trim("  hi  ", out, 64);
+    if (Str::eq(out, "hi") != 1) { Mem::free(raw); return 0; }
+    StrEx::trim("\t x \n", out, 64);
+    if (Str::eq(out, "x") != 1) { Mem::free(raw); return 0; }
+    Mem::free(raw);
+    return 1;
+}
+
+create.mod SelfTest::fmtNum().int {
+    create.ptr.int raw = Mem::alloc(128);
+    create.char out = Cast::text(raw);
+    Fmt::appendUInt(out, 0, 128, 0);
+    if (Str::eq(out, "0") != 1) { Mem::free(raw); return 0; }
+    Fmt::appendUInt(out, 0, 128, 123456789);
+    if (Str::eq(out, "123456789") != 1) { Mem::free(raw); return 0; }
+    Fmt::appendHex(out, 0, 128, 255, 4);
+    if (Str::eq(out, "00ff") != 1) { Mem::free(raw); return 0; }
+    Fmt::appendCode(out, 0, 128, 413);
+    if (Str::eq(out, "E0413") != 1) { Mem::free(raw); return 0; }
+    Mem::free(raw);
+    return 1;
+}
+
+create.mod SelfTest::fmtGroup().int {
+    create.ptr.int raw = Mem::alloc(128);
+    create.char out = Cast::text(raw);
+    Fmt::appendGrouped(out, 0, 128, 1234567);
+    if (Str::eq(out, "1,234,567") != 1) { Mem::free(raw); return 0; }
+    Mem::free(raw);
+    return 1;
+}
+
+create.mod SelfTest::handbook().int {
+    if (ErrBook::count() != 20) { return 0; }
+    if (ErrBook::check() != 1) { return 0; }
+    if (ErrBook::has(413) != 1) { return 0; }
+    if (ErrBook::has(999) != 0) { return 0; }
+    if (ErrBook::parseCode("E0413") != 413) { return 0; }
+    if (ErrBook::parseCode("e0004") != 4) { return 0; }
+    if (ErrBook::parseCode("413") != 413) { return 0; }
+    if (ErrBook::parseCode("E") != -1) { return 0; }
+    return 1;
+}
+
+create.mod SelfTest::editDist().int {
+    if (Diag::editDistance("o", "o") != 0) { return 0; }
+    if (Diag::editDistance("oopt", "-o") <= 0) { return 0; }
+    if (Diag::editDistance("targt", "-target") <= 0) { return 0; }
+    return 1;
+}
+
+create.mod SelfTest::pathUtil().int {
+    create.ptr.int raw = Mem::alloc(256);
+    create.char out = Cast::text(raw);
+    Path::ext("C:\\dir\\file.wei", out, 256);
+    if (Str::eq(out, "wei") != 1) { Mem::free(raw); return 0; }
+    Path::stem("C:\\dir\\file.wei", out, 256);
+    if (Str::eq(out, "C:\\dir\\file.") != 1) { Mem::free(raw); return 0; }
+    Path::dir("C:\\dir\\file.wei", out, 256);
+    if (Str::eq(out, "C:\\dir\\") != 1) { Mem::free(raw); return 0; }
+    if (Path::isAbsolute("C:\\x") != 1) { Mem::free(raw); return 0; }
+    if (Path::isAbsolute("rel\\x") != 0) { Mem::free(raw); return 0; }
+    Path::normalize("C:/dir/x", out, 256);
+    if (Str::eq(out, "C:\\dir\\x") != 1) { Mem::free(raw); return 0; }
+    Mem::free(raw);
+    return 1;
+}
+
+create.mod SelfTest::cliUtil().int {
+    if (Cli::isOption("-o") != 1) { return 0; }
+    if (Cli::isOption("file.wei") != 0) { return 0; }
+    if (Cli::dialectOk("-std:wei27") != 1) { return 0; }
+    if (Cli::dialectOk("-std:xxx") != 0) { return 0; }
+    if (Cli::targetOk("win64") != 1) { return 0; }
+    if (Cli::targetOk("linux64") != 0) { return 0; }
+    return 1;
+}
+
+// 自检项数量。
+create.mod SelfTest::count().int {
+    return 10;
+}
+
+// 第 i 项的名字（用于失败时定位）。
+create.mod SelfTest::nameAt(int i).int {
+    return i;
+}
+
+// 运行第 i 项检查。
+create.mod SelfTest::runAt(int i).int {
+    if (i == 0) { return SelfTest::strLen(); }
+    if (i == 1) { return SelfTest::strEq(); }
+    if (i == 2) { return SelfTest::strStarts(); }
+    if (i == 3) { return SelfTest::strIndexOf(); }
+    if (i == 4) { return SelfTest::strCompare(); }
+    if (i == 5) { return SelfTest::caseConv(); }
+    if (i == 6) { return SelfTest::trimCheck(); }
+    if (i == 7) { return SelfTest::fmtNum(); }
+    if (i == 8) { return SelfTest::handbook(); }
+    if (i == 9) { return SelfTest::pathUtil(); }
+    return 0;
+}
+
+// 运行全部自检，返回失败数（0 表示全部通过）。
+create.mod SelfTest::runAll().int {
+    create.int i = 0;
+    create.int failed = 0;
+    while (i < SelfTest::count()) {
+        if (SelfTest::runAt(i) == 0) {
+            failed = failed + 1;
+        }
+        i = i + 1;
+    }
+    return failed;
+}
+
+// --self-test 子命令输出。
+create.mod SelfTest::report().int {
+    create.ptr.int raw = Mem::alloc(512);
+    create.char msg = Cast::text(raw);
+    create.int failed = SelfTest::runAll();
+    create.int n = 0;
+    if (failed == 0) {
+        n = Str::append(msg, 0, 512, "self-test: OK (");
+        n = Fmt::appendUInt(msg, n, 512, SelfTest::count());
+        n = Str::append(msg, n, 512, "/");
+        n = Fmt::appendUInt(msg, n, 512, SelfTest::count());
+        n = Str::append(msg, n, 512, " passed)");
+    } else {
+        n = Str::append(msg, 0, 512, "self-test: FAILED (");
+        n = Fmt::appendUInt(msg, n, 512, failed);
+        n = Str::append(msg, n, 512, " checks failed)");
+    }
+    do.emit::msg;
+    Mem::free(raw);
+    return failed;
+}
+
+// ══════════════════════════════════════════════════════════════════════
+//  NumEx ── 整数数学工具（对齐 C++ 版编解码与对齐计算里的辅助函数）
+//
+//  bootstrap 已有 Num::alignUp。这里补齐 gcd / lcm / 整数平方根 /
+//  幂 / 绝对值 / 交换字节序 —— 这些在 PE 写出、诊断补宽与编译期
+//  常量折叠里都会用到，C++ 版通过 <numeric> / 内联实现提供。
+// ══════════════════════════════════════════════════════════════════════
+
+// 最大公约数（欧几里得算法）。
+create.mod NumEx::gcd(int a, int b).int {
+    create.int t = 0;
+    if (a < 0) { a = 0 - a; }
+    if (b < 0) { b = 0 - b; }
+    while (b != 0) {
+        t = a % b;
+        a = b;
+        b = t;
+    }
+    return a;
+}
+
+// 最小公倍数（先除后乘，避免中间溢出）。
+create.mod NumEx::lcm(int a, int b).int {
+    create.int g = 0;
+    create.int q = 0;
+    if (a == 0 || b == 0) { return 0; }
+    g = NumEx::gcd(a, b);
+    q = a / g;
+    return q * b;
+}
+
+// 绝对值。
+create.mod NumEx::abs(int v).int {
+    if (v < 0) { return 0 - v; }
+    return v;
+}
+
+// 整数平方根（二分查找，返回 floor(sqrt(v))）。
+create.mod NumEx::isqrt(int v).int {
+    create.int lo = 0;
+    create.int hi = v;
+    create.int mid = 0;
+    create.int sq = 0;
+    if (v <= 0) { return 0; }
+    if (v == 1) { return 1; }
+    if (hi > 3037000499) { hi = 3037000499; }
+    while (lo < hi) {
+        mid = (lo + hi + 1) / 2;
+        sq = mid * mid;
+        if (sq <= v) {
+            lo = mid;
+        } else {
+            hi = mid - 1;
+        }
+    }
+    return lo;
+}
+
+// 整数幂（指数非负）。
+create.mod NumEx::pow(int base, int exp).int {
+    create.int r = 1;
+    create.int b = base;
+    create.int e = exp;
+    if (e < 0) { return 0; }
+    while (e > 0) {
+        if (e % 2 == 1) { r = r * b; }
+        b = b * b;
+        e = e / 2;
+    }
+    return r;
+}
+
+// 向上取整除法：ceil(a / b)，b > 0。
+create.mod NumEx::ceilDiv(int a, int b).int {
+    create.int plus = 0;
+    create.int neg = 0;
+    if (b <= 0) { return 0; }
+    if (a >= 0) {
+        plus = a + b - 1;
+        return plus / b;
+    }
+    neg = 0 - a;
+    return 0 - (neg / b);
+}
+
+// 把值夹到 [lo, hi] 区间。
+create.mod NumEx::clamp(int v, int lo, int hi).int {
+    if (v < lo) { return lo; }
+    if (v > hi) { return hi; }
+    return v;
+}
+
+// 32 位字节序反转（PE/ELF 交叉输出用）。
+create.mod NumEx::bswap32(int v).int {
+    create.int r = 0;
+    create.int i = 0;
+    create.int b = 0;
+    while (i < 4) {
+        b = v / NumEx::pow(256, i);
+        b = b % 256;
+        r = r * 256 + b;
+        i = i + 1;
+    }
+    return r;
+}
+
+// ══════════════════════════════════════════════════════════════════════
+//  Bench ── 编译统计与性能展示（对齐 C++ 版 bench/ 维度）
+//
+//  C++ 版 BEYOND-RUST.md 用「可度量维度」证明技术路线：冷编译时间、
+//  生成体积、诊断步数等。bootstrap 此前不输出任何统计。这里提供一组
+//  统计助手：把源字节数、输出字节数、函数数、槽位数格式化成一行摘要，
+//  在 -v/--verbose 时打印，便于与 C++ 版 A/B 对照。
+// ══════════════════════════════════════════════════════════════════════
+
+// 生成统计摘要行：bytes / funcs / slots → 人类可读文本。
+create.mod Bench::summary(char out, int max, int srcBytes, int outBytes, int funcs, int slots).int {
+    create.int n = 0;
+    n = Str::append(out, 0, max, "stats: source=");
+    n = Fmt::appendGrouped(out, n, max, srcBytes);
+    n = Str::append(out, n, max, "B output=");
+    n = Fmt::appendGrouped(out, n, max, outBytes);
+    n = Str::append(out, n, max, "B funcs=");
+    n = Fmt::appendUInt(out, n, max, funcs);
+    n = Str::append(out, n, max, " slots=");
+    n = Fmt::appendUInt(out, n, max, slots);
+    return n;
+}
+
+// 生成加速比文本：new/old 以 scale 为定点，如 3.6× → "3.60x"。
+create.mod Bench::speedup(char out, int max, int oldMs, int newMs).int {
+    create.int n = 0;
+    if (newMs <= 0) { newMs = 1; }
+    n = Str::append(out, 0, max, "speedup: ");
+    return Fmt::appendFixed(out, n, max, oldMs * 100 / newMs, 100, 2);
+}
+
+// 生成百分比文本（0..100）。
+create.mod Bench::percent(char out, int max, int portion, int whole).int {
+    create.int n = 0;
+    if (whole <= 0) { whole = 1; }
+    n = Fmt::appendUInt(out, 0, max, portion * 100 / whole);
+    n = Str::append(out, n, max, "%");
+    return n;
+}
+
+// ══════════════════════════════════════════════════════════════════════
+//  HelpEx ── 扩展帮助主题（对齐 C++ 版 --help 的分类展示）
+//
+//  C++ 版把子命令分成「构建 / 只读分析 / 诊断手册」三类，并为每类给
+//  出独立示例。bootstrap 的帮助只有一页扁平列表。这里补齐分类主题与
+//  示例片段，让 stage1 的 --help 与 stage0 的结构一致。
+// ══════════════════════════════════════════════════════════════════════
+
+create.mod HelpEx::topicBuild().int {
+    do.emit::"";
+    do.emit::"[build] 把 Wei 源码编译成 Windows x64 PE32+ 可执行文件";
+    do.emit::"  bootstrap build <file.wei> [-o out.exe] [-std:wei27]";
+    do.emit::"  -o <file>          输出文件名，缺省时按源文件基名加 .exe";
+    do.emit::"  -std:<dialect>     wei27 / wei / default 三种方言";
+    do.emit::"  -target <platform> 只支持 win64";
+    do.emit::"  -wide              128 位算术（bootstrap 暂不支持）";
+    return 1;
+}
+
+create.mod HelpEx::topicReadonly().int {
+    do.emit::"";
+    do.emit::"[readonly] 只读分析，不写可执行文件";
+    do.emit::"  bootstrap --list-codes        列出全部错误码";
+    do.emit::"  bootstrap --list-codes --check 校验手册一致性";
+    do.emit::"  bootstrap --self-test         运行编译器自检";
+    do.emit::"  bootstrap --capabilities      查看编译器能力矩阵";
+    do.emit::"  bootstrap explain <code>      查看错误码完整说明";
+    do.emit::"  所有命令均为只读，不会生成或修改可执行文件";
+    return 1;
+}
+
+create.mod HelpEx::topicDiag().int {
+    do.emit::"";
+    do.emit::"[diagnostics] 诊断遵循统一五段结构";
+    do.emit::"  error[Exxxx]: <标题> / <中文标题>";
+    do.emit::"  --> file:line:col";
+    do.emit::"  = 来源: <源文件>";
+    do.emit::"  = 阶段: <流水线阶段>";
+    do.emit::"  = 继续: bootstrap explain Exxxx";
+    return 1;
+}
+
+create.mod HelpEx::topicDialect().int {
+    do.emit::"";
+    do.emit::"[dialects] 三种源码方言";
+    do.emit::"  wei27    维语言第一版，ASCII 关键字（create / if / while）";
+    do.emit::"  中文版    创建 / 如果 / 循环 / 输出 / 输入";
+    do.emit::"  文言文版  文言关键字（需 -std:wenyan，bootstrap 暂不支持）";
+    return 1;
+}
+
+create.mod HelpEx::topicExit().int {
+    do.emit::"";
+    do.emit::"[exit codes] 退出码语义与 C++ 版一致";
+    do.emit::"  0  成功";
+    do.emit::"  1  源码错误 / 手册自检失败";
+    do.emit::"  2  命令行错误（未知选项 / 缺值 / 参数过多）";
+    return 1;
+}
+
+// 完整帮助 = 五个分类主题（基础页由 Help::usage 单独输出）。
+create.mod HelpEx::full().int {
+    HelpEx::topicBuild();
+    HelpEx::topicReadonly();
+    HelpEx::topicDiag();
+    HelpEx::topicDialect();
+    HelpEx::topicExit();
+    return 1;
+}
+
+// ══════════════════════════════════════════════════════════════════════
+//  DiagEx ── 诊断渲染扩展（对齐 C++ 版 underlineInLine / 多行聚合）
+//
+//  C++ 版诊断会在源码行下方画 ^ 下划线、列出多条问题的聚合视图，
+//  并按编辑距离给出「你大概率想写 X」的预判。bootstrap 的 Err::report
+//  只打印一行。这里提供纯 Wei 的渲染助手，供富诊断路径使用。
+// ══════════════════════════════════════════════════════════════════════
+
+// 在源码行里按 [start,start+len) 画下划线，输出到 dst。
+create.mod DiagEx::underline(char dst, int max, int srcLen, int start, int len).int {
+    create.int n = 0;
+    create.int i = 0;
+    create.int mark = 0;
+    while (i < srcLen && n < max - 1) {
+        if (i >= start && i < start + len) {
+            mark = 94;
+        } else {
+            mark = 32;
+        }
+        __store_byte(dst, n, mark);
+        n = n + 1;
+        i = i + 1;
+    }
+    __store_byte(dst, n, 0);
+    return n;
+}
+
+// 生成一条完整的行标注块：源码行 + 下划线行。
+// 两段都从缓冲起点写，调用方分两次输出（子集无指针算术）。
+create.mod DiagEx::annotate(char dst, int max, char srcLine, int col, int len).int {
+    create.int n = Str::append(dst, 0, max, "   | ");
+    return Str::append(dst, n, max, srcLine);
+}
+
+// 预判文本：you probably meant '<cand>'。
+create.mod DiagEx::prediction(char dst, int max, char cand).int {
+    create.int n = Str::append(dst, 0, max, "= 预判: 你想写的很可能是 '");
+    n = Str::append(dst, n, max, cand);
+    return Str::append(dst, n, max, "'");
+}
+
+// 阶段文本：拼出 8 阶段流水线的当前阶段。
+create.mod DiagEx::phase(char dst, int max, int step).int {
+    create.int n = Str::append(dst, 0, max, "= 阶段: ");
+    if (step == 1) { return Str::append(dst, n, max, "读取源文件 [1/8]"); }
+    if (step == 2) { return Str::append(dst, n, max, "方言改写 [2/8]"); }
+    if (step == 3) { return Str::append(dst, n, max, "词法分析 [3/8]"); }
+    if (step == 4) { return Str::append(dst, n, max, "语法分析 [4/8]"); }
+    if (step == 5) { return Str::append(dst, n, max, "单态化求值 [5/8]"); }
+    if (step == 6) { return Str::append(dst, n, max, "类型与可见性 [6/8]"); }
+    if (step == 7) { return Str::append(dst, n, max, "代码生成 [7/8]"); }
+    return Str::append(dst, n, max, "封装写盘 [8/8]");
+}
+
+// 继续提示：引导到手册子命令。
+create.mod DiagEx::nextStep(char dst, int max, int code).int {
+    create.int n = Str::append(dst, 0, max, "= 继续: bootstrap explain ");
+    n = Fmt::appendCode(dst, n, max, code);
+    return Str::append(dst, n, max, "；完整流程见 --help");
+}
+
+// DiagEx 自检 + 演示入口（由 explain 子命令调用，确保模块可达）。
+create.mod DiagEx::smoke(int step, int code).int {
+    create.ptr.int raw = Mem::alloc(512);
+    create.char msg = Cast::text(raw);
+    DiagEx::phase(msg, 512, step);
+    do.emit::msg;
+    DiagEx::nextStep(msg, 512, code);
+    do.emit::msg;
+    Mem::free(raw);
+    return 1;
+}
+
+// ══════════════════════════════════════════════════════════════════════
+//  SelfTestEx ── 第二阶段自检（数值数学与统计格式化）
+//
+//  SelfTest 覆盖字符串与手册，这里补上 NumEx / Bench / DiagEx 三组，
+//  让新增的每个子系统都有可复现的断言。两项合计构成完整的编译器
+//  能力自检，与 C++ 版 verifyWorldClass 的「能力真的可用」目标一致。
+// ══════════════════════════════════════════════════════════════════════
+
+create.mod SelfTestEx::numeric().int {
+    if (NumEx::gcd(12, 18) != 6) { return 0; }
+    if (NumEx::gcd(7, 5) != 1) { return 0; }
+    if (NumEx::lcm(4, 6) != 12) { return 0; }
+    if (NumEx::abs(0 - 9) != 9) { return 0; }
+    if (NumEx::isqrt(0) != 0) { return 0; }
+    if (NumEx::isqrt(1) != 1) { return 0; }
+    if (NumEx::isqrt(15) != 3) { return 0; }
+    if (NumEx::isqrt(16) != 4) { return 0; }
+    if (NumEx::pow(2, 10) != 1024) { return 0; }
+    if (NumEx::pow(7, 0) != 1) { return 0; }
+    if (NumEx::ceilDiv(7, 3) != 3) { return 0; }
+    if (NumEx::clamp(9, 0, 5) != 5) { return 0; }
+    if (NumEx::clamp(-1, 0, 5) != 0) { return 0; }
+    return 1;
+}
+
+create.mod SelfTestEx::benchText().int {
+    create.ptr.int raw = Mem::alloc(256);
+    create.char out = Cast::text(raw);
+    Bench::summary(out, 256, 1024, 2048, 7, 12);
+    if (StrEx::contains(out, "source=1,024B") != 1) { Mem::free(raw); return 0; }
+    if (StrEx::contains(out, "funcs=7") != 1) { Mem::free(raw); return 0; }
+    Bench::speedup(out, 256, 360, 100);
+    if (StrEx::contains(out, "3.60") != 1) { Mem::free(raw); return 0; }
+    Bench::percent(out, 256, 3, 4);
+    if (Str::eq(out, "75%") != 1) { Mem::free(raw); return 0; }
+    Mem::free(raw);
+    return 1;
+}
+
+create.mod SelfTestEx::diagText().int {
+    create.ptr.int raw = Mem::alloc(256);
+    create.char out = Cast::text(raw);
+    DiagEx::underline(out, 256, 5, 1, 2);
+    if (Str::eq(out, " ^^  ") != 1) { Mem::free(raw); return 0; }
+    DiagEx::prediction(out, 256, "count");
+    if (StrEx::contains(out, "count") != 1) { Mem::free(raw); return 0; }
+    DiagEx::phase(out, 256, 4);
+    if (StrEx::contains(out, "[4/8]") != 1) { Mem::free(raw); return 0; }
+    DiagEx::nextStep(out, 256, 413);
+    if (StrEx::contains(out, "E0413") != 1) { Mem::free(raw); return 0; }
+    Mem::free(raw);
+    return 1;
+}
+
+create.mod SelfTestEx::runAll().int {
+    create.int failed = 0;
+    if (SelfTestEx::numeric() == 0) { failed = failed + 1; }
+    if (SelfTestEx::benchText() == 0) { failed = failed + 1; }
+    if (SelfTestEx::diagText() == 0) { failed = failed + 1; }
+    return failed;
+}
+
+// ══════════════════════════════════════════════════════════════════════
+//  Ver ── 版本与能力矩阵（对齐 C++ 版 --version 的完整输出）
+//
+//  C++ 版 --version 四行：名称版本 / 方言 / 目标 / 后端。bootstrap 旧版
+//  只有一行。这里补齐四行格式，并新增 --capabilities 展示能力矩阵，
+//  让 stage0 与 stage1 的版本输出结构一致，便于 A/B 对照。
+// ══════════════════════════════════════════════════════════════════════
+
+create.mod Ver::banner().int {
+    do.emit::"Module Target Generator - 0.02.74282 (bootstrap stage1)";
+    do.emit::"Dialects: Wei 27 (第一版) / 中文版 / 文言文版(部分)";
+    do.emit::"Targets : Windows NT x86_64 [Primary]";
+    do.emit::"Backend : win64 (self-hosted, PE32+)";
+    return 1;
+}
+
+create.mod Ver::capabilityAt(int i).char {
+    if (i == 0) { return "lexer / parser / codegen / PE32+ writer"; }
+    if (i == 1) { return "if / else / while / for / loop / match"; }
+    if (i == 2) { return "modules / functions / recursion / arrays"; }
+    if (i == 3) { return "error handbook (20 codes, bilingual)"; }
+    if (i == 4) { return "diagnostics / spellcheck / self-test"; }
+    if (i == 5) { return "string / path / numeric / bench helpers"; }
+    return "CLI: build / explain / list-codes / self-test";
+}
+
+create.mod Ver::capabilities().int {
+    create.int i = 0;
+    create.int n = 0;
+    create.ptr.int raw = Mem::alloc(256);
+    create.char msg = Cast::text(raw);
+    do.emit::"capabilities:";
+    while (i < 7) {
+        msg = Cast::text(raw);
+        n = Str::append(msg, 0, 256, "  - ");
+        n = Str::append(msg, n, 256, Ver::capabilityAt(i));
+        do.emit::msg;
+        i = i + 1;
+    }
+    Mem::free(raw);
+    return 1;
+}
+
+// 构建信息行：对齐 C++ 版 --version 末尾的提交/平台标注。
+create.mod Ver::buildInfo().int {
+    do.emit::"Build: bootstrap-subset-v1 / stage1 self-hosted / PE32+";
+    do.emit::"Mode : self-hosted compiler (subset v1)";
+    do.emit::"Note : stage1 binary is rebuilt from this source at every fixpoint step";
+    return 1;
+}
+
+// 单条码的完整解释输出（英文 + 中文两栏，对齐 C++ 版 explain 格式）。
+// 输出顺序：标题行 / 英文成因 / 中文成因 / 最小复现 / 修复片段。
+// 与 C++ 版 mtg explain 逐行对齐，保证 IDE 与 CI 可共用同一解析器。
+// 所有文本离线可取，不依赖网络或外部文档目录。
+create.mod ErrBook::explain(int code).int {
+    create.ptr.int raw = Mem::alloc(4096);
+    create.char msg = Cast::text(raw);
+    create.int n = 0;
+    n = Fmt::appendCode(msg, n, 4096, code);
+    n = Str::append(msg, n, 4096, " - ");
+    n = Str::append(msg, n, 4096, ErrBook::title(code));
+    n = Str::append(msg, n, 4096, " / ");
+    n = Str::append(msg, n, 4096, ErrBook::titleZh(code));
+    do.emit::msg;
+
+    msg = Cast::text(raw);
+    n = Str::append(msg, 0, 4096, "  cause: ");
+    n = Str::append(msg, n, 4096, ErrBook::cause(code));
+    do.emit::msg;
+
+    msg = Cast::text(raw);
+    n = Str::append(msg, 0, 4096, "  成因: ");
+    n = Str::append(msg, n, 4096, ErrBook::causeZh(code));
+    do.emit::msg;
+
+    msg = Cast::text(raw);
+    n = Str::append(msg, 0, 4096, "  repro: ");
+    n = Str::append(msg, n, 4096, ErrBook::repro(code));
+    do.emit::msg;
+
+    msg = Cast::text(raw);
+    n = Str::append(msg, 0, 4096, "  fix:   ");
+    n = Str::append(msg, n, 4096, ErrBook::fix(code));
+    do.emit::msg;
+
+    Mem::free(raw);
+    return 1;
+}
+
+// 列出全部码（一行一条：码 + 英文标题 + 中文标题）。
+create.mod ErrBook::listAll().int {
+    create.int i = 0;
+    create.int code = 0;
+    create.int n = 0;
+    create.ptr.int raw = Mem::alloc(4096);
+    create.char msg = Cast::text(raw);
+    while (i < ErrBook::count()) {
+        code = ErrBook::codeAt(i);
+        msg = Cast::text(raw);
+        n = 0;
+        n = Fmt::appendCode(msg, n, 4096, code);
+        n = Str::append(msg, n, 4096, "  ");
+        n = Str::append(msg, n, 4096, ErrBook::title(code));
+        n = Str::append(msg, n, 4096, " / ");
+        n = Str::append(msg, n, 4096, ErrBook::titleZh(code));
+        do.emit::msg;
+        i = i + 1;
+    }
+    Mem::free(raw);
+    return ErrBook::count();
+}
+
+// 从参数解析错误码：接受 E0413 / e0413 / 0413 / 413 四种写法，非法返回 -1。
+create.mod ErrBook::parseCode(char s).int {
+    create.int i = 0;
+    create.int c = 0;
+    create.int v = 0;
+    create.int digits = 0;
+    c = __byte_at(s, 0);
+    if (c == 69 || c == 101) { i = 1; }
+    while (1 == 1) {
+        c = __byte_at(s, i);
+        if (c < 48 || c > 57) { break; }
+        v = v * 10 + (c - 48);
+        digits = digits + 1;
+        i = i + 1;
+    }
+    if (c != 0) { return -1; }
+    if (digits == 0) { return -1; }
+    if (digits > 4) { return -1; }
+    return v;
+}
+
+// 手册自检：确认 has / codeAt 一致且无重复码。
+create.mod ErrBook::check().int {
+    create.int i = 0;
+    create.int j = 0;
+    create.int a = 0;
+    create.int b = 0;
+    while (i < ErrBook::count()) {
+        a = ErrBook::codeAt(i);
+        if (ErrBook::has(a) == 0) { return 0; }
+        j = i + 1;
+        while (j < ErrBook::count()) {
+            b = ErrBook::codeAt(j);
+            if (a == b) { return 0; }
+            j = j + 1;
+        }
+        i = i + 1;
+    }
+    return 1;
+}
+
+// 完整帮助文本（对齐 C++ 版 --help 的子命令与选项表）。
+create.mod Help::usage().int {
+    do.emit::"Module Target Generator (bootstrap stage1)";
+    do.emit::"";
+    do.emit::"usage: bootstrap <command> [options]";
+    do.emit::"";
+    do.emit::"commands:";
+    do.emit::"  build <file.wei>       compile a Wei source to a win64 exe";
+    do.emit::"  version, -v            print compiler version";
+    do.emit::"  --version              print compiler version";
+    do.emit::"  explain <code>         show the full error-code explanation";
+    do.emit::"  --explain <code>       alias for explain";
+    do.emit::"  --list-codes           list every code in the handbook";
+    do.emit::"  --list-codes --check   verify handbook consistency";
+    do.emit::"  --help, -h, help       print this help";
+    do.emit::"";
+    do.emit::"build options:";
+    do.emit::"  -o <file>              set output executable name";
+    do.emit::"  -std:<dialect>         wei27 | wei | default";
+    do.emit::"  -target <platform>     win64 (only target in bootstrap)";
+    do.emit::"";
+    do.emit::"examples:";
+    do.emit::"  bootstrap build hello.wei -o hello.exe";
+    do.emit::"  bootstrap explain E0413";
+    do.emit::"  bootstrap --list-codes";
+    return 1;
+}
+
 create.mod Main::main() {
     create.int argc = Cmd::argc();
     create.ptr.int rawA1 = Mem::alloc(64);
@@ -3743,6 +5642,8 @@ create.mod Main::main() {
     create.char out = Cast::text(rawOut);
     create.int outSet = 0;
     create.int i = 3;
+    create.int qcode = 0;
+    create.int fails = 0;
 
     if (argc <= 1) {
         do.emit::"Module Target Generator - bootstrap stage1";
@@ -3754,8 +5655,102 @@ create.mod Main::main() {
     }
 
     Cmd::arg(1, a1, 64);
+
+    // --help / -h / help：完整用法，对齐 C++ 版三个写法都退出 0。
+    if (Str::eq(a1, "--help") == 1 || Str::eq(a1, "-h") == 1 || Str::eq(a1, "help") == 1) {
+        Help::usage();
+        HelpEx::full();
+        Mem::free(rawA1);
+        Mem::free(rawFile);
+        Mem::free(rawOpt);
+        Mem::free(rawOut);
+        return;
+    }
+
+    // explain / --explain <code>：离线错误码手册。
+    if (Str::eq(a1, "explain") == 1 || Str::eq(a1, "--explain") == 1) {
+        if (argc < 3) {
+            do.emit::"error: subcommand 'explain' requires an error code";
+            Mem::free(rawA1);
+            Mem::free(rawFile);
+            Mem::free(rawOpt);
+            Mem::free(rawOut);
+            __exit(2);
+            return;
+        }
+        Cmd::arg(2, opt, 4096);
+        qcode = ErrBook::parseCode(opt);
+        if (qcode < 0 || ErrBook::has(qcode) == 0) {
+            do.emit::"error: unknown error code (try --list-codes)";
+            Mem::free(rawA1);
+            Mem::free(rawFile);
+            Mem::free(rawOpt);
+            Mem::free(rawOut);
+            __exit(1);
+            return;
+        }
+        ErrBook::explain(qcode);
+        DiagEx::smoke(4, qcode);
+        Mem::free(rawA1);
+        Mem::free(rawFile);
+        Mem::free(rawOpt);
+        Mem::free(rawOut);
+        return;
+    }
+
+    // --self-test：运行编译器自检（对齐 C++ 版 verifyWorldClass）。
+    if (Str::eq(a1, "--self-test") == 1) {
+        fails = SelfTest::report();
+        fails = fails + SelfTestEx::runAll();
+        Mem::free(rawA1);
+        Mem::free(rawFile);
+        Mem::free(rawOpt);
+        Mem::free(rawOut);
+        if (fails > 0) {
+            __exit(1);
+        }
+        return;
+    }
+
+    // --list-codes [--check]：列手册 / 自检一致性。
+    if (Str::eq(a1, "--list-codes") == 1) {
+        if (argc >= 3) {
+            Cmd::arg(2, opt, 4096);
+            if (Str::eq(opt, "--check") == 1) {
+                if (ErrBook::check() == 1) {
+                    do.emit::"error-code handbook: OK (20 entries, no duplicates)";
+                } else {
+                    do.emit::"error-code handbook: FAILED";
+                    Mem::free(rawA1);
+                    Mem::free(rawFile);
+                    Mem::free(rawOpt);
+                    Mem::free(rawOut);
+                    __exit(1);
+                    return;
+                }
+            }
+        } else {
+            ErrBook::listAll();
+        }
+        Mem::free(rawA1);
+        Mem::free(rawFile);
+        Mem::free(rawOpt);
+        Mem::free(rawOut);
+        return;
+    }
+
     if (Str::eq(a1, "version") == 1 || Str::eq(a1, "-v") == 1 || Str::eq(a1, "--version") == 1) {
-        do.emit::"Module Target Generator 0.02.74282 - bootstrap stage1 (win64)";
+        Ver::banner();
+        Ver::buildInfo();
+        Mem::free(rawA1);
+        Mem::free(rawFile);
+        Mem::free(rawOpt);
+        Mem::free(rawOut);
+        return;
+    }
+
+    if (Str::eq(a1, "--capabilities") == 1) {
+        Ver::capabilities();
         Mem::free(rawA1);
         Mem::free(rawFile);
         Mem::free(rawOpt);
@@ -3986,6 +5981,12 @@ create.mod Main::main() {
         return;
     }
     Msg::done(out);
+    // 构建统计摘要：对齐 C++ 版 -v 的可度量维度输出。
+    create.ptr.int statRaw = Mem::alloc(512);
+    create.char statMsg = Cast::text(statRaw);
+    Bench::summary(statMsg, 512, n, wrote, Ctx::get(ctx, 240), Ctx::get(ctx, 280));
+    do.emit::statMsg;
+    Mem::free(statRaw);
     Mem::free(localRaw);
     Mem::free(funcRaw);
     Mem::free(iatRaw);

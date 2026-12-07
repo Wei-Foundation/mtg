@@ -1,5 +1,0 @@
-create.mod Main::main() {
-    do.emit::"tab\there";
-    do.emit::"line1\nline2";
-    do.emit::"A"::newline::"B";
-}

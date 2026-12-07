@@ -69,6 +69,11 @@ int main() {
           "hex number");
     check(tokenDump("create.int n = 5;", wei::Dialect::Wei27).find("T{int}") != std::string::npos,
           "type keyword");
+    check(tokenDump("create.bigint a = 1;", wei::Dialect::Wei27).find("T{bigint}") != std::string::npos,
+          "builtin bigint type");
+    const std::string bigZh = tokenDump("巨数 大整数", wei::Dialect::Chinese);
+    check(bigZh.find("T{巨数}") != std::string::npos, "Chinese bigint alias 巨数", bigZh);
+    check(bigZh.find("T{大整数}") != std::string::npos, "Chinese bigint alias 大整数", bigZh);
 
     const std::string zh = tokenDump("创建.模块 Main::main() {", wei::Dialect::Chinese);
     check(zh.find("K{创建}") != std::string::npos, "Chinese keyword 创建", zh);
@@ -146,7 +151,7 @@ int main() {
     check(wei::completions("__", wei::Dialect::Wei27, "").size() >= 5, "builtin completions");
     check(wei::completions("数组", wei::Dialect::Wei27, "").size() >= 1, "snippet completion by label");
 
-    check(wei::snippets().size() == 9, "9 snippets");
+    check(wei::snippets().size() == 10, "10 snippets");
     check(std::string(wei::dialectArg(wei::Dialect::Chinese)) == "zh", "Chinese -std alias");
     check(std::string(wei::dialectArg(wei::Dialect::Classical)) == "wenyan", "Classical -std alias");
     check(std::string(wei::dialectArg(wei::Dialect::Wei27)).empty(), "Wei27 has no -std flag");

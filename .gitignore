@@ -30,14 +30,24 @@ out/
 node_modules/
 package-lock.json
 
-# Wei Studio IDE 工作区产物（源码 .wei 保留）
-/ide/workspace/*.exe
-/ide/workspace/.norm/
+# Wei Studio IDE 工作区（运行时用户文件与 .norm 产物，不入库）
+/ide/workspace/
 
 # 本地性能分析 / 编译产物（不入库，磁盘保留）
 /gmon.out
 /mtg_prof.exe
+/mtg_fast.exe
 /qt-ide/tests/core_test.exe
+
+# 根目录临时编译探针（_d0.wei / _s1.exe 等实验产物）
+/_*.exe
+/_*.wei
+/_*.out
+/_*.err
+
+# 本地备份文件
+*.bak*
+
 
 # 本地生成的基准结果与大体积手册（源码与 .wei 示例保留）
 /bench/RESULTS.*
@@ -55,3 +65,15 @@ package-lock.json
 .DS_Store
 Thumbs.db
 desktop.ini
+
+# bigint 运行时的构建中间产物（bigint_rt.c / build.sh / bigint_rt.inc 入库）
+/src/birt/*.bin
+/src/birt/*.exe
+/src/birt/nm.txt
+
+# 安装包解包验证与打包中间产物（setup.exe 与 payload/ 保留）
+/_cabverify/
+/qt-ide/release/stage/
+/qt-ide/release/installer.res
+/qt-ide/release/*.cab
+/qt-ide/release/*.ddf

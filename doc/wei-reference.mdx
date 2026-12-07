@@ -170,6 +170,9 @@ mtg build <文件.wei> [选项]
 
 | 子命令 | 说明 |
 | --- | --- |
+| `mtg --help` / `-h` / `help` | 打印完整命令行用法（含全部选项与子命令） |
+| `mtg check <文件.wei> [--json]` | 只跑前端检查，不生成可执行文件；`--json` 输出机器可读诊断 |
+| `mtg fmt <文件.wei> [--check] [-o <文件>] [--write] [--width=N]` | 只调整空白，不改写方言与字面量；默认输出到 stdout |
 | `mtg --version` | 版本、方言、目标与后端信息 |
 | `mtg --pipeline` | 打印完整编译流程与每步职责 |
 | `mtg --list-codes` | 列出全部内置错误码 |
@@ -1412,70 +1415,46 @@ create.mod Main::main() {
 - 中文模式规范化层为子串替换：中文标识符中若含 `空` 会被改成 `null`，故判空接口命名为 `零素` 而非 `已空`；`释放` 是语言关键字，故释放接口命名为 `回收`。
 - 容量由调用方保证，越界写入不会自动扩容。
 
-### 13.6 标准库：任意精度整数（bigint.wei）
+### 13.6 内建任意精度整数（`bigint`）
 
-`bigint.wei` 提供**任意精度（无限精度）有符号整数**：位数只受分配容量限制，
-不受 Wei 内建 `int`（64 位）或 `-wide`（128 位）的位宽约束。它是纯 Wei 源码
-库模块，不依赖编译器内建，一次 `import bigint;` 即可使用。
-
-表示法为小端 **16 位 limb**（基 2^16），每个 limb ∈ [0, 65536)：
-
-```
-b[0]      = 符号：0 非负，1 负
-b[1]      = 有效 limb 个数 n（n==0 表示 0）
-b[2..n+1] =  limbs（低位在前）
-```
+`bigint`（中文别名 `巨数` / `大整数`）是编译器**内建类型**，不需要 `import`、
+不依赖任何 `.wei` 库文件。它突破 `int`（64 位）与 `-wide`（128 位）的位宽上限，
+位数只受运行时 arena 容量限制（32 MiB，约 838 万个 32 位 limb ≈ 2500 万位十进制）。
 
 ```wei
-import bigint;
-
 create.mod Main::main() {
-    create.ptr a = Big::alloc(32);   // 容量 32 个 limb ≈ 512 位
-    create.ptr b = Big::alloc(32);
-    Big::fromInt(a, 1);
+    create.bigint a = 1;
     create.int i = 0;
-    while (i < 200) {                // 计算 2^200，远超 128 位
-        Big::add(a, a, b);
-        Big::copy(b, a);
+    while (i < 200) {
+        a = a * 2;
         i = i + 1;
     }
-    do.emit::Big::digits(a);         // 13（200 = 12*16 + 8）
-    do.emit::Big::limb(a, 12);       // 256 = 2^8
-    Big::free(a); Big::free(b);
+    do.emit::a;                 // 2^200，61 位十进制
+    do.emit::a / 1000000007;    // 商（整除，截断小数）
+    do.emit::a % 1000000007;    // 余，符号跟随被除数
 }
 ```
 
-接口一览：
+支持的运算：`+`、`-`、`*`、`/`、`%`、一元 `-`，与 64 位 `int` 的混合运算
+（自动提升为 `bigint`），以及 `do.emit::` 十进制输出。运算结果的符号遵循
+截断除法：余数符号与被除数相同，`0` 的符号始终为 `0`。
 
-| 接口 | 说明 |
-|---|---|
-| `Big::alloc(cap)` | 分配容量为 `cap` limb 的大整数，返回 `ptr` 句柄 |
-| `Big::free(b)` | 释放句柄 |
-| `Big::clear(b)` | 清零 |
-| `Big::copy(a, out)` | 复制 |
-| `Big::fromInt(b, v)` | 用 64 位 `int` 初始化 |
-| `Big::isZero(b)` / `Big::sign(b)` | 判零 / 取符号（1/0/-1） |
-| `Big::cmpAbs(a, b)` / `Big::cmp(a, b)` | 绝对值比较 / 带符号比较 |
-| `Big::addAbs` / `Big::subAbs` | 绝对值加减（内部用） |
-| `Big::add(a, b, out)` | 带符号加法，支持 `out` 与输入别名 |
-| `Big::sub(a, b, out, tmp)` | 带符号减法，需额外临时句柄 |
-| `Big::neg(a, out)` | 取反 |
-| `Big::mul(a, b, out)` | schoolbook 乘法，O(n·m)；**out 不得与 a/b 别名** |
-| `Big::digits(b)` / `Big::limb(b, i)` | 有效 limb 数 / 取第 i 个 limb |
+实现说明：运行时以位置无关机器码 blob 内嵌在 `mtg` 中，编译时原样发射进每个
+使用了 `bigint` 的目标程序；它不调用 libc、不含外部符号或 `.text` 重定位，
+通过 4 个连续全局槽（`arena_base, arena_end, cur, chunk`）管理 BSS 中的
+32 MiB arena。arena 采用 bump 分配，不在运算中途回收。
 
-正确性验证：2^200 = 13 limbs 且最高 limb=256；2^100 × 2^100 = 2^200；
-100! = 33 limbs；带符号减法 5−12 = −7、12−5 = 7 均正确。
-
-性能定位（与 `-wide` 的分工）：
+性能定位：
 
 - `int`（默认 64 位）：最快，带溢出 panic。
-- `-wide`（128 位）：在本版本中已优化到与默认 `int` **同一速度**
-  （公平 A/B：1e8 次累加循环 ratio≈0.98×），适合已知不超过 128 位的热路径。
-- `bigint.wei`（任意精度）：纯库实现，加法 O(n)、乘法 O(n·m)，有函数调用
-  与循环开销；100! 约 20 ms。**它换来的是无位宽上限**，而不是与 `-wide`
-  相同的单指令速度——任意精度运算在数学上必须随位数线性增长，无法在固定
-  宽度寄存器上做到与 128 位单指令同速。需要极速且位数有上界时用 `-wide`，
-  需要突破位宽上限时用 `bigint.wei`。
+- `-wide`（128 位）：已优化到与默认 `int` 同一速度，适合位数有上界的热路径。
+- `bigint`（任意精度）：加法/减法 O(n)、乘法 O(n·m)，除法随位数增长；十进制
+  输出按 10^9 分块转换。它换来的是无位宽上限，速度必然随位数增长，不能与
+  固定宽度的单指令算术同速。位数有上界且追求极速时用 `-wide`，需要突破位宽
+  上限时用 `bigint`。
+
+> 旧版纯 Wei 标准库 `bigint.wei`（`Big::*` 接口）已被内建类型取代；
+> `bigint` 现为保留关键字，`import bigint;` 不再是受支持的用法。
 
 <!--cont-->
 

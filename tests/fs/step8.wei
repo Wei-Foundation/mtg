@@ -1,5 +1,0 @@
-create.mod Main::main() {
-    do.emit::__fs_size("fs_tmpdir/a.txt");
-    do.emit::__fs_exists("fs_tmpdir/a.txt");
-    do.emit::__fs_mtime("fs_tmpdir/a.txt");
-}

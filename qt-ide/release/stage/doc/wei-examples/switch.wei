@@ -1,9 +1,0 @@
-create.mod Main::main() {
-    create.int x = 2;
-    switch x {
-        case 1: do.emit::111;
-        case 2: do.emit::222;
-        case 3: do.emit::333;
-        default: do.emit::999;
-    }
-}

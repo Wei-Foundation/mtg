@@ -1,6 +1,6 @@
 ;*** BEGIN **********************************************************
 ;**                                                                **
-;** Automatically generated on: Sun Nov 22 09:53:33 2026           **
+;** Automatically generated on: Mon Nov 23 20:34:01 2026           **
 ;**                                                                **
 ;** MakeCAB Version: 5.00                                 **
 ;**                                                                **
@@ -10,7 +10,7 @@
 [cabinet list]
 1,1,BlockFlow.cab
 [file list]
-1,1,BlockFlow.exe,907078
+1,1,BlockFlow.exe,907590
 1,1,D3Dcompiler_47.dll,4173928
 1,1,Qt6Core.dll,10951944
 1,1,Qt6Gui.dll,11403520
@@ -20,13 +20,13 @@
 1,1,libgcc_s_seh-1.dll,143872
 1,1,libstdc++-6.dll,2577920
 1,1,libwinpthread-1.dll,56832
-1,1,mtg.exe,3580058
+1,1,mtg.exe,3619919
 1,1,opengl32sw.dll,20639888
-1,1,doc\wei-reference.mdx,198955
+1,1,doc\wei-reference.mdx,198186
 1,1,doc\wei-examples\arith.wei,190
 1,1,doc\wei-examples\array.wei,279
-1,1,doc\wei-examples\bigint.wei,6871
-1,1,doc\wei-examples\bigint_demo.wei,415
+1,1,doc\wei-examples\bigint.wei,553
+1,1,doc\wei-examples\bigint_demo.wei,538
 1,1,doc\wei-examples\bitwise.wei,193
 1,1,doc\wei-examples\breakcont.wei,229
 1,1,doc\wei-examples\bytes.wei,201
@@ -85,9 +85,9 @@
 1,1,styles\qmodernwindowsstyle.dll,244496
 1,1,tls\qcertonlybackend.dll,107784
 1,1,tls\qschannelbackend.dll,273680
-1,1,vendor\mtg.exe,3580058
+1,1,vendor\mtg.exe,3619919
 ;*** END ************************************************************
 ;**                                                                **
-;** Automatically generated on: Sun Nov 22 09:53:33 2026           **
+;** Automatically generated on: Mon Nov 23 20:34:01 2026           **
 ;**                                                                **
 ;*** END ************************************************************

@@ -1,5 +1,0 @@
-create.mod Main::main() {
-    do.emit::"before";
-    __exit(7);
-    do.emit::"after";
-}

@@ -1,8 +1,0 @@
-create.mod Main::main() {
-    create.tuple t = (10, 20, 30);
-    create.int a = t.0;
-    create.int b = t.1;
-    create.int c = t.2;
-    do.emit::a + b + c;
-    __rt_free(t);
-}

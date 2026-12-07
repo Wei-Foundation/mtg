@@ -18,7 +18,7 @@ from collections import Counter
 
 ROOT = os.path.abspath(os.path.dirname(__file__))
 IRB = os.path.dirname(ROOT)
-MTG = os.path.join(os.path.dirname(IRB), "mtg.exe")
+MTG = os.environ.get("IRB_MTG") or os.path.join(os.path.dirname(IRB), "mtg.exe")
 
 # ---------- 用例定义 ----------
 # EXP: (id, name, 语句, 期望, status, 缺口)

@@ -95,16 +95,104 @@ mtg build <文件.wei> [选项]
 会直接报用法错误，而不是把 `-o` 当成打不开的文件。`-target` 只接受
 `win64` / `linux64`（大小写不敏感），拼错会报错退出 2，不会静默回退到 `win64`。
 
+所有 build 参数都经过白名单校验：拼错的选项（如 `-oopt`）会报错退出 2，
+并给出最接近的登记选项；多余的第二个源文件同样被拒绝。`-o` / `-target`
+的独立取值不能是下一个选项（`-o -g` 会报缺值），前缀式选项
+`-emit-norm:` / `-std:` / `-check=` 缺少值也会立即报错。`precompile`
+子命令的 `-o` 采用同样的校验。源文件之后写 `--help` 可直接查看用法。
+
 其他子命令：
 
 | 命令 | 说明 |
 | --- | --- |
+| `mtg check <文件.wei> [--json] [-std:<方言>]` | 只做前端检查（读/改写/词法/语法/单态/类型），不生成可执行文件；`--json` 输出机器可读诊断 |
+| `mtg fmt <文件.wei> [--check] [-o <文件>] [--write] [--width=N]` | 只调整空白的格式化器，不改字面量与注释；默认输出到 stdout |
+| `mtg tokens <文件.wei> [--json] [--stat] [-std:<方言>]` | 词法可视化：逐 token 打印类型名/文本/行列；`--json` 机器可读，`--stat` 只看类型计数 |
+| `mtg outline <文件.wei> [--json] [-std:<方言>]` | 符号大纲：模块/函数签名/部件/全局/import 及行列位置；`--json` 供 IDE 消费 |
+| `mtg lint <文件.wei> [--json] [--stats] [--enable=ID]` | 只读静态分析：25 条规则、源码内抑制、级别过滤与 JSON 输出 |
 | `mtg --help` / `-h` / `help` | 打印完整命令行用法 |
 | `mtg --version` | 版本、方言、目标与后端信息 |
 | `mtg --pipeline` | 打印编译流程与各步骤职责 |
 | `mtg --list-codes` | 列出全部内置错误码 |
 | `mtg explain <错误码>` | 查看错误码的中英说明与可编译的修复示例 |
 | `mtg precompile <文件.wei>` | 把库预编译成 `.mod` 模块接口 |
+
+`mtg check` 与 `build` 共用同一条前端流水线，错误码、行列位置和建议完全一致，
+适合 IDE 实时查错或 CI 只验证不打包。退出码：`0` 通过、`1` 源码/前端错误、
+`2` 命令行参数错误。JSON 形如
+`{"ok":false,"file":"a.wei","phase":"parse","items":0,"modules":0,"imports":0,
+"error":{"code":"E0001","message":"...","line":2,"col":14,"len":1}}`；
+成功时 `error` 为 `null`。`check` 拒绝 `-o` / `-target` 等 build 专属选项，
+也不会写出任何可执行文件。`mtg check a.wei -std:zh -emit-norm:norm.wei` 仍会
+导出方言改写结果，方便对照学习。
+
+`mtg fmt` 与 `-emit-norm:` 完全不同：它不改写方言、不解析 AST，只重新排列
+空白（花括号缩进、运算符两侧、逗号/分号后、行尾空格），字符串和注释逐字
+保留，因此也适用于文言方言。默认把结果写到 stdout，不改动源文件；
+`-o <文件>` 写到指定路径，`--write` 显式就地写回，`--width=N` 设置每层缩进
+（1..8，默认 4）。`--check` 只报告「第 N 行起需要格式化」并返回 1，
+已规范则返回 0，适合 CI 使用；它不能与 `-o` / `--write` 同时给出。
+格式化结果幂等：`fmt fmt a.wei` 的第二遍输出与第一遍完全一致。
+`tests/fmt_command_check.cpp`（纯 C++）覆盖这些行为，`make fmt-command-check`
+一键验证。
+
+`mtg tokens` 只走 read → 方言改写 → lex 三个阶段，不解析 AST、不生成可执行文件，
+适合给方言改写排错、给 IDE 语法高亮提供 token 位置。默认逐行输出
+`行:列 / 类型 / 文本`，末行是 `Eof`；`--json` 输出
+`{"ok":true,"file":"a.wei","phase":"lex","count":N,"tokens":[{"type":"Kw_create",
+"text":"create","line":1,"col":1},...],"error":null}`，失败时 `error` 含
+`code`/`message`/`line`/`col`/`len`；`--stat` 只按类型名排序列出出现次数。
+`-std:<方言>` 先规范化再词法，`-emit-norm:<文件>` 导出规范化结果。
+退出码：`0` 成功、`1` 词法错误、`2` 命令行错误。`tests/tokens_command_check.cpp`
+（纯 C++）覆盖上述行为，`make tokens-command-check` 一键验证。
+
+`mtg outline` 走 read → 方言改写 → lex → parse 四阶段，只抽取 AST 的
+**声明层**：模块（含 priority / 依赖拓扑序 / init / deinit）、函数完整签名
+（`name<T>(p: type) -> ret` 与 `export` / `private` / `async` 标记）、
+部件及成员、模块级变量、契约、`import` / `use` / 类型别名 / 宏，
+每项带 `行:列`。它不做单态化与类型检查，因此类型错但语法可解析的源码
+仍能看到结构；也不会生成可执行文件。默认输出缩进树，`--json` 输出
+`{"ok":true,"file":"a.wei","phase":"parse","counts":{"modules":1,
+"functions":1,"parts":0,"globals":0,"macros":0,"imports":0},
+"scopes":[{"kind":"module","name":"Main","detail":"priority=0",
+"line":1,"col":1,"symbols":[{"kind":"function","name":"main","detail":"()",
+"flags":"","line":1,"col":1}]}],"error":null}`，失败时 `error` 含
+`code`/`message`/`line`/`col`/`len`。`-std:<方言>` 与 `-emit-norm:<文件>`
+语义与 `check` 一致。退出码：`0` 成功、`1` 语法/前端错误、`2` 命令行错误。
+
+`mtg lint` 是**只读**的源码级静态分析器，位于编译器诊断的上一层：编译器负责
+"能不能编译"，lint 负责"编译得过但很可能是 bug"。它不调用前端流水线、
+不写回源文件、不生成任何产物，因此可在保存时高频运行。内置 25 条规则
+（W1001..W1025），覆盖未使用局部/参数、变量遮蔽、不可达代码、字面量除零、
+自比较、重复分支条件、条件里的赋值、自赋值、浮点数直接比较、重复字符串与
+魔法数字、TODO 注释、行长/尾随空白/缩进/嵌套/函数长度、重复 import、
+空语句与空条件体、链式比较等。每条规则都有稳定 ID、中英级别名、定位、
+成因与修复建议：`mtg lint --list` 列目录，`mtg lint --explain W1004` 查单条，
+`mtg lint --self-test` 自检规则目录与引擎。
+
+默认只有 `error` 级发现让退出码变成 1；`--fail-on-warning` / `--fail-on-note`
+可逐级收紧，`--severity=warning|error` 可过滤输出（默认 `note` 全报）。
+`--enable=ID,ID` 只跑列出规则，`--disable=ID,ID` 关闭规则，两者均可在
+源码旁的 `.mtglint` 里配置（也支持 `--config=<文件>`）：
+
+```ini
+disable = W1016, W1024
+max-line = 100
+severity = warning
+```
+
+源码内可用 `// mtg:ignore[W1001]` 抑制本行、`// mtg:ignore-next-line[W1004]`
+抑制下一行、`// mtg:ignore-file[W1016]` 抑制整个文件；抑制按规则 ID 精确
+生效，不会关掉同一行的其它问题。`--json` 输出
+`{"tool":"mtg-lint","version":1,"file":"a.wei","summary":{"total":N,
+"errors":N,"warnings":N,"notes":N},"findings":[...]}`，每条 finding 带
+`rule`/`severity`/`line`/`col`/`message`/`suggestion`/`source`，适合 IDE
+与 CI 消费；`--stats` 按规则汇总次数，`--quiet` 只留定位行。
+退出码：`0` 未发现错误、`1` 命中退出阈值、`2` 用法或 IO 错误。
+`tests/lint_engine_check.cpp`（纯 C++）覆盖上述行为，
+`make lint-engine-check` 一键验证。
+`tests/outline_command_check.cpp`（纯 C++）覆盖文本/JSON/签名/语法错/参数错/
+只读性，`make outline-command-check` 一键验证。
 
 Windows 控制台里输入 `-std:中文` 若出现乱码，改用等价的 `-std:zh`。诊断颜色只在
 真实终端生效，重定向到管道/文件时自动降级为纯文本，也可用 `NO_COLOR=1` 关闭。
@@ -280,12 +368,32 @@ error[E0277]: '?' 只能在返回 Result 的函数中使用
 
 - **精确标注**：`^` 按 CJK 显示宽度对齐；拼错标识符时按编辑距离给出候选
   （例如 `coumt` 会提示 `count`）。
+- **未声明名字统一诊断**：标识符、下标、赋值、函数调用四条路径一律 `E0425`
+  富诊断，不再出现有的报错误码、有的只报一句裸文本的情况。建议候选按
+  **局部变量 → 全局符号 → 内置函数 → 关键字** 分级取最近的，避免 `int`
+  这类短关键字抢走变量名建议；命中时写明候选来自哪一层，没有相近候选时
+  给出「先声明 / 先 import」的可操作提示。`mtg check <文件.wei>` 与
+  `mtg build` 看到的是同一份诊断。
 - **多文件来源**：显示绝对路径、总行数，并区分主源文件与导入模块。
-- **离线手册**：14 条中英双语错误码编在编译器里，含成因、最小复现与修复片段。
+- **找不到类型统一诊断**：Parser 的 `create 后的类型未知` 与 TypeChecker 的
+  10 处类型查询出口一律归到 `E0412`（此前前者被误判成 `E0308` 类型不匹配，
+  后者是裸文本最终兜底成 `E0000`）。诊断在内置类型、已声明的类与类型别名中
+  按编辑距离给候选，例如 `boool` 提示 `bool`；`mtg explain E0412` 可离线查看
+  成因与可编译的修复片段。
+- **模块契约统一诊断**：`impl 接口 for 模块` 的签名检查统一报 `E0413`，主标签
+  落在出错的 `impl` 行而不是文件末尾。缺函数、签名不符、private 实现、重复
+  impl 与多目标歧义都在同一条诊断里聚合列出，并附可照抄的修复写法；
+  同一接口被两个模块同时满足时明确报歧义，不再由后写的覆盖先写的。
+  `mtg explain E0413` 可离线查看成因与可编译示例。
+- **离线手册**：20 条中英双语错误码编在编译器里，含成因、最小复现与修复片段。
+  覆盖 `E0000`（内部兜底）、`E0004`（枚举 switch 未穷尽）、`E0412`（找不到类型）、
+  `E0413`（模块契约不满足）、`E0502`（必然越界）与 `E0503`（必然溢出）——
+  编译器实际会发射的码都能 `explain` 查到。
 
 ```bash
 mtg --list-codes
-mtg explain E0277       # 等价于 mtg --explain E0277
+mtg --list-codes --check  # 自检：发射码与手册是否一一对应
+mtg explain E0277       # 等价于 mtg --explain E0277（大小写不敏感）
 ```
 
 ---
@@ -386,9 +494,14 @@ g++ -std=c++26 -O3 -o mtg.exe src\main.cpp      # Windows
 验证与冒烟测试：
 
 ```bash
-make check        # 构建并打印版本
-make cli-check    # python tests/cli_smoke.py：帮助、参数校验与目标平台
-make clean        # 清理构建产物
+make check              # 构建并打印版本
+make cli-check          # python tests/cli_smoke.py：帮助、参数校验与目标平台
+make cli-options-check  # 纯 C++：未知选项、拼写建议、缺值与多余位置参数
+make check-command-check # 纯 C++：check 前端检查、JSON 诊断与零副作用
+make undeclared-name-check # 纯 C++：四条未声明名字出口的统一富诊断
+make type-name-check    # 纯 C++：找不到类型 E0412、拼写候选与手册同步
+make contract-diagnostics-check # 纯 C++：E0413、impl 行锚点、重复与多目标歧义
+make clean              # 清理构建产物
 ```
 
 Windows 下把 `make` 换成 `mingw32-make`。
@@ -440,6 +553,12 @@ qt-ide/tests/                    核心、调试器与冒烟测试
 doc/wei-reference.mdx            维语言语法参考手册（源文件）
 doc/*.pdf                        参考手册的中文/双语/英文排版版本
 tests/cli_smoke.py               CLI 冒烟测试（make cli-check）
+tests/cli_options_check.cpp      CLI 选项校验回归（make cli-options-check）
+tests/check_command_check.cpp    check 子命令回归（make check-command-check）
+tests/fmt_command_check.cpp      fmt 子命令回归（make fmt-command-check）
+tests/tokens_command_check.cpp   tokens 子命令回归（make tokens-command-check）
+tests/outline_command_check.cpp  outline 子命令回归（make outline-command-check）
+tests/type_name_check.cpp        找不到类型诊断回归（make type-name-check）
 ironresponsebench-d324-2026/      IRB 一致性测试集与结果
 vendor/mtg.exe                   Windows x64 预编译编译器
 saolei.wenyan.wei                文言文扫雷示例

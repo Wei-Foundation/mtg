@@ -1,9 +1,0 @@
-enum Status { Ok = 0, Warn = 10, Fail = 20 }
-create.mod Main::main() {
-    create.int s = Warn;
-    switch s {
-        case 0: do.emit::0;
-        case 10: do.emit::10;
-        case 20: do.emit::20;
-    }
-}

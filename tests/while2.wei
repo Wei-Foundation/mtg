@@ -1,7 +1,0 @@
-create.mod Main::main() {
-    create.int n = 0;
-    while ( n < 3 ) {
-        n = n + 1;
-    }
-    do.emit:: n;
-}

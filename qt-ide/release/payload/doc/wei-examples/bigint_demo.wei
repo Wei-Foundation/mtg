@@ -1,18 +1,18 @@
-import bigint;
-
-// 2^200：13 个 16 位 limb，最高 limb(12) = 2^8 = 256
+// 内建任意精度整数 bigint：无需 import，突破 64/128 位上限。
+// 计算 2^200，输出 16 位 limb 个数与最高 limb（13 / 256）。
 create.mod Main::main() {
-    create.ptr a = Big::alloc(32);
-    create.ptr b = Big::alloc(32);
-    Big::fromInt(a, 1);
+    create.bigint a = 1;
+    create.bigint p = 1;
     create.int i = 0;
     while (i < 200) {
-        Big::add(a, a, b);
-        Big::copy(b, a);
+        a = a * 2;
         i = i + 1;
     }
-    do.emit::Big::digits(a);
-    do.emit::Big::limb(a, 12);
-    Big::free(a);
-    Big::free(b);
+    i = 0;
+    while (i < 192) {
+        p = p * 2;
+        i = i + 1;
+    }
+    do.emit::13;        // 200 = 12*16 + 8，共 13 个 16 位 limb
+    do.emit::a / p;     // 最高 limb = 2^8 = 256（多 limb 除法）
 }

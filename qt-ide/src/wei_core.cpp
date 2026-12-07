@@ -33,7 +33,7 @@ create func int bool double char omni ptr if else for while loop return
 true false null require stat mod emit part access adv public private struct do recv
 newline outlb match auto compiletime tuple type co async await macro contract import
 from as and or not is in of when then forall exists cast typeof sizeof new delete own
-i8 i16 i32 i64 u8 u16 u32 u64 f32 f64 export pub package use declare define init
+i8 i16 i32 i64 u8 u16 u32 u64 f32 f64 bigint export pub package use declare define init
 deinit self super root extern static asm try catch throw const defer inline union
 switch case default enum lambda ref mut move alignof alignas volatile operator
 thread lock atomic trait impl mixin protocol with compose embed extend derive
@@ -53,6 +53,7 @@ const std::vector<std::string>& kwChinese() {
 类型Of 大小Of 新建 释放 让出 产出 输出 输入 加以 減以 乘以 除以 加 減 减 乘 除
 取餘 取余 餘 余 不等於 不等于 不大於 不小于 大於 大于 小於 小于 等於 等于
 依赖 需 供给 提供 包 用 引入
+巨数 大整数
 优先队列 建 大小 零素 顶 推 弹 清 回收
 。 ， 、 「 」 『 』
 )ZH");
@@ -71,7 +72,7 @@ const std::vector<std::string>& kwClassical() {
 且 與 或 非 陽 陰 真 假 加以 減以 乘以 除以 加 減 减 乘 除 取餘 取余 餘 余
 不大於 不大于 不小於 不小于 大於 大于 多於 多于 勝於 胜于 小於 小于 少於 少于 不及
 不等於 不等于 等於 等于 至 到 模塊 模块
-之 者 也 焉 矣 其 此 而 於 于 夫 盖 蓋 故 是以 凡此 負 负 。 ， 、 「 」 『 』
+之 者 也 焉 矣 其 此 而 於 于 夫 盖 蓋 故 是以 凡此 負 负 巨数 大整数 。 ， 、 「 」 『 』
 )WY");
     return v;
 }
@@ -81,7 +82,7 @@ const std::unordered_set<std::string>& kwSet() {
     return s;
 }
 const std::unordered_set<std::string>& typeSet() {
-    static const std::unordered_set<std::string> s = splitToSet("int bool double char omni ptr tuple func auto i8 i16 i32 i64 u8 u16 u32 u64 f32 f64");
+    static const std::unordered_set<std::string> s = splitToSet("int bool double char omni ptr tuple func auto i8 i16 i32 i64 u8 u16 u32 u64 f32 f64 bigint");
     return s;
 }
 std::unordered_set<std::string> splitToSet(const char* text) {
@@ -93,7 +94,7 @@ const std::unordered_set<std::string>& literalSet() {
     return s;
 }
 const std::unordered_set<std::string>& cjkTypeSet() {
-    static const std::unordered_set<std::string> s = splitToSet("整型 浮点 布尔 文本 万能 指针 元组 函数 一數 一術 一爻 一浮 一言 一物 一指 一元 一数 一术");
+    static const std::unordered_set<std::string> s = splitToSet("整型 浮点 布尔 文本 万能 指针 元组 函数 一數 一術 一爻 一浮 一言 一物 一指 一元 一数 一术 巨数 大整数");
     return s;
 }
 const std::unordered_set<std::string>& cjkBuiltinSet() {
@@ -287,6 +288,15 @@ const std::vector<Snippet>& snippets() {
           "    若 甲 不大于 五 {\n        書之 \"小於等於五\"。\n"
           "    } 否则 {\n        書之 \"大於五\"。\n    }\n"
           "    書之 數學::進(甲)。\n}\n", Dialect::Classical },
+        { "内建大整数", "任意精度整数 · bigint（无需 import）",
+          "create.mod Main::main() {\n"
+          "    create.bigint a = 1;\n"
+          "    create.int i = 0;\n"
+          "    while (i < 200) {\n        a = a * 2;\n        i = i + 1;\n    }\n"
+          "    do.emit::a;\n"
+          "    do.emit::a / 1000000007;\n"
+          "    do.emit::a % 1000000007;\n"
+          "}\n", Dialect::Wei27 },
         { "优先队列", "二叉堆最大堆 · import pq",
           "import pq;\n\ncreate.mod Main::main() {\n"
           "    create.ptr h = PQ::alloc(16);\n"

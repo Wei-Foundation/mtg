@@ -4,8 +4,194 @@
 
 ## [未发布]
 
+### Fixed
+
+- **自举链被 57 个「惰性保留字」长期阻塞**：`kEngKws` 里 62 个词（target /
+  build / version / arch / platform / final / outer ...）虽登记为 TokType，
+  却从未被任何 parser 分支消费，只在枚举、表、tokenName、tokenTypeName
+  四处出现。它们把自举源码里的同名参数名一律词法化成保留字，`mtg build
+  src/bootstrap.wei` 断在 `bootstrap.wei:1175` 的 `target`，fixpoint 一直
+  无法闭环。新增 `kDormantKeywords` 集合，在 `readIdentOrKeyword` 出口把
+  它们降级为 Ident；真正的语法关键字不在此集合，行为逐字不变。同时把
+  `::` 之后的 token 一律归一为 Ident（与 `autoAttachBuiltinModules` 的
+  contextual keyword 设计一致），使 `Parse::var` 这类成员名不再被
+  `Kw_var` 挡住——自举源码现在能被 stage0 完整编译成 stage1。
+- **`Parser::verifyWorldClass` 编译失败**：`msg += r.name + ": " +
+  r.detail + "\n"` 对两个 `const char*` 做 `+`，C++ 里非法，导致含该
+  自检分支的构建直接报错；改用 `std::string(...)` 显式转换。
+- 补 `#include <unordered_set>`（惰性关键字集合所需头文件）。
+
 ### Added
 
+- **`src/bootstrap.wei` 净增 2007 行（4004 → 6005），对齐 C++ 版能力**：
+  - `ErrBook` 内置错误码手册：20 条中英双语码（E0000/E0413/E0425/
+    E0502 ...），每条含成因、最小复现与修复片段；新增 `explain <code>`、
+    `--explain <code>`、`--list-codes`、`--list-codes --check` 子命令，
+    完全离线，与 C++ 版 `mtg explain` 逐行对齐。
+  - `Fmt` / `StrEx` / `Path` / `NumEx` / `Bench` 纯 Wei 工具库：十六进制、
+    错误码、千分位、定点小数、子串查找、裁剪、大小写、路径归一、gcd/lcm/
+    整数平方根、统计摘要与加速比文本，全部基于冻结子集实现。
+  - `Diag` / `DiagEx` 富诊断渲染：错误码 + 来源 + 阶段 + 下划线 + 预判 +
+    继续提示五段结构，以及编辑距离拼写建议，对齐 C++ 版诊断质量。
+  - `Cli` 参数校验助手：选项/方言/目标白名单、缺值与拼写建议信息，
+    退出码语义与 C++ 版一致（0/1/2）。
+  - `SelfTest` / `SelfTestEx` 编译器自检：覆盖上述全部新增子系统，
+    `--self-test` 一键回归，对齐 C++ 版 `verifyWorldClass`。
+  - `Help` / `HelpEx` / `Ver` 完整帮助、分类主题、版本横幅与能力矩阵：
+    `--help` / `-h` / `help` / `--version` / `--capabilities` 与 C++ 版
+    结构一致。
+  - 构建成功后输出统计摘要行（source/output 字节、函数数、槽位数），
+    对齐 C++ 版 `-v` 的可度量维度输出。
+- 修正自举源码里与关键字重合的局部变量名（`temp` → `tempSlot`），
+  这些标识符此前会触发 E0103。
+
+### Known Issues
+
+- stage1 生成的 PE 在带命令行参数运行时，`Cmd::argc` / `Cmd::arg` 读取
+  `GetCommandLineA` 返回内容时挂起；已用未扩充的原始 bootstrap.wei 复现，
+  属既有问题、非本次引入，因此 `stage2` 尚未闭环。IAT 槽 48 已确认正确
+  指向 `GetCommandLineA`，根因待进一步定位。
+
+### Added
+
+- **新增 `mtg lint` 只读静态分析器（25 条规则，净增约 2300 行 C++）**：
+  编译器此前只有"源码能不能编译"的诊断，没有"编译得过但很可能是 bug"
+  这一层。新增自包含的 `src/lint_engine.h`：手写词法器（UTF-8 标识符、
+  字符串、注释、多字符运算符）、行/作用域模型、函数签名识别器、25 条
+  W1001..W1025 规则（未使用局部/参数、遮蔽、不可达代码、字面量除零、
+  自比较、空块、重复分支条件、冗余 else、条件里赋值、自赋值、缺 return、
+  浮点等值比较、重复字符串/魔法数字、TODO、行长/空白/缩进/嵌套/函数长度、
+  重复 import、空语句、空条件体、链式比较），每条带稳定 ID、级别、成因、
+  修复建议与行列锚点。支持 `--json` / `--stats` / `--quiet`、
+  `--severity` 过滤、`--enable`/`--disable`、`.mtglint` 配置、
+  `// mtg:ignore[...]` 三级抑制、`--list` / `--explain` / `--self-test`，
+  并给出未知选项的最近拼写建议。`main.cpp` 仅在命令分派与帮助文本处接入，
+  既有编译流水线零改动。`tests/lint_engine_check.cpp`（纯 C++）覆盖模式
+  命令、定位、抑制、JSON、只读性、参数校验与级别过滤，
+  `make lint-engine-check` 一键验证；README 同步。
+
+### Fixed
+
+- **模块契约错误指向 EOF、错误码随消息措辞漂移，多目标 impl 被静默覆盖**：
+  `verifyTraitImpls()` 在所有顶层声明解析完之后才运行，旧代码用
+  `die(all, cur())` 报错，`cur()` 恒为 EOF；`classify()` 又按消息里偶然
+  出现的词分类——"缺少函数" 被归成 `E0104`（括号未闭合），"参数类型不符"
+  被归成 `E0308`（类型不匹配）。IDE 按码过滤与跳转全部落空。新增 `E0413`
+  "模块契约不满足"，在通用分支前截住所有契约错；每条问题记住所属 impl
+  的行列，诊断主标签落在 impl 声明上，多条问题仍一次性聚合。
+  同时把 `impls_` 从"接口名 → 单条声明"改为"接口名 → 声明列表"：
+  同一接口对不同模块的多次 impl 不再被合并或覆盖，各自独立走完整检查；
+  多个目标都通过时显式报歧义并列出候选（静态派发表只有一个键，不能
+  静默选一个）。转发函数按 (接口, 方法) 只生成一次，避免歧义先被
+  "成员重复定义" 的假错误掩盖。手册 19→20 条，`emittedCodes()`、
+  `predictIntent()`、`classify()`、README 同步；端到端自检加入合同码/
+  位置与多目标歧义两例，`tests/contract_diagnostics_check.cpp`（纯 C++）
+  覆盖手册、文本/JSON 诊断、重复 impl、歧义、合法契约与只读性，
+  `make contract-diagnostics-check` 一键验证。
+- **类型名写错给出两种互相矛盾的诊断**：Parser 的 `create 后的类型未知 'xxx'`
+  被 `classify()` 里通用的 "类型" 分支抢走，报成 `E0308`（类型不匹配）；
+  TypeChecker 的 10 处（变量 / 字段 / 部件成员 / 函数与方法返回类型 /
+  `new` / `cast`）则各抛裸 `runtime_error`，最后兜底成 `E0000`。两者修法完全不同，
+  IDE 按码过滤与 CI 统计都会失真。新增 `E0412` 并让两条路径共用：手册条目含
+  中英说明、成因、最小复现与可编译修复片段；富诊断带源码行列与 `^` 标注，
+  在内置类型 + 已声明类 + 类型别名中按编辑距离给候选（`boool` → `bool`），
+  用户名字优先于短关键字；`predictIntent` 与 `emittedCodes()` 同步登记，
+  `mtg --list-codes --check` 可自检手册一致性。`tests/type_name_check.cpp`
+  （纯 C++）覆盖 explain、手册自检、文本/JSON 诊断、拼写候选、合法源码与只读性，
+  `make type-name-check` 一键验证；README 与错误码索引同步。
+- **错误码手册漏收 4 个编译器实际发射的码**：`mtg explain E0000` / `E0004` /
+  `E0502` / `E0503` 此前一律报"未知错误码"，与手册"编译器报出的每个 code
+  都能查到"的承诺冲突，开发者按诊断里的码去查手册时扑空。四码已补齐中英
+  标题、成因、最小复现与可编译修复片段；`predictIntent` 同步补上对应推断。
+  根因是发射点与手册分散维护、没有一致性校验：新增 `emittedCodes()` 发射码
+  清单与 `checkCodeBook()` 自检，`mtg --list-codes --check` 可即时报告缺失或
+  孤立条目。`tests/error_codes_check.cpp`（纯 C++）覆盖补录码、大小写容错、
+  自检通过与未知码行为，`make error-codes-check` 一键验证；README 与
+  `mtg --help` 同步登记。
+
+### Added
+
+- **`mtg outline` 符号大纲子命令**：为 IDE 大纲视图与 CI 结构快照提供
+  机器可读的声明层信息。走 read → 方言改写 → lex → parse 四阶段，不做
+  单态化/类型检查，所以类型错但语法可解析的源码仍能看结构；只读，
+  不生成可执行文件。文本模式输出缩进树，`--json` 输出 `ok`/`file`/
+  `phase`/`counts`/`scopes`/`error`，逐项带行:列；覆盖模块（含 priority、
+  依赖拓扑序、init/deinit）、函数签名（`name<T>(p: type) -> ret` 及
+  export/private/async 标记）、部件及成员、模块级变量、契约、
+  import/use/类型别名/宏。`-std:<方言>`、`-emit-norm:<文件>` 与 `check`
+  一致，独立选项白名单沿用拼写建议，退出码 0/1/2。
+  `tests/outline_command_check.cpp`（纯 C++）覆盖文本/JSON/签名/语法错/
+  参数错/只读性，`make outline-command-check` 一键验证；README 与
+  `mtg --help` 同步登记。
+- **`mtg tokens` 词法可视化子命令**：把 `Lexer` 的 token 流原样呈现——全部
+  285 种 token 类型的可读名称（含中文关键字 token）、字面文本与行列位置，
+  末行 `Eof`；只走 read → 方言改写 → lex 三阶段，不解析 AST、不生成代码、
+  不写产物。`--json` 输出 `ok`/`file`/`phase`/`count`/`tokens`/`error`
+  （错误含 code/message/line/col/len），`--stat` 按类型名列出出现次数，
+  `-std:<方言>` 与 `-emit-norm:<文件>` 与 `check` 一致，退出码 0/1/2。
+  独立选项白名单沿用拼写建议。`tests/tokens_command_check.cpp`（纯 C++）
+  覆盖文本/JSON/统计/方言/词法错误/参数错误/只读性，`make tokens-command-check`
+  一键验证；README 与 `mtg --help` 同步登记。
+- **`mtg fmt` 只改空白的源码格式化器**：按花括号深度重排缩进，补齐运算符、
+  逗号与分号后的空格，去掉行尾空格并统一换行；字符串字面量与注释（含中文、
+  文言标点）逐字保留，不做方言改写、不解析 AST、不生成代码。默认输出到
+  stdout，`-o <文件>` 写指定路径，`--write` 显式就地写回，`--width=N` 设置
+  缩进宽度（1..8，默认 4），`--check` 在 CI 中只检查格式并返回 0/1。
+  格式化幂等，参数错误与 `build` / `check` 一样走白名单和拼写建议、退出 2。
+  `tests/fmt_command_check.cpp`（纯 C++）覆盖缩进/空格、字面量保留、幂等、
+  只读默认与参数校验，`make fmt-command-check` 一键验证；README 与 `mtg --help`
+  同步登记。
+
+- **内建标准库 —— 44 个数据结构直接编进编译器本体**：44 个数据结构的 Wei
+  源码已作为内置模块嵌入 `src/main.cpp` 的 `weiBuiltinModule()`，`import <名>;`
+  时从编译器内存取，**磁盘上不需要 `lib/` 目录**，编译器自带（与 bigint 一样
+  是本体能力，不是外部库文件）。涵盖线性容器
+  （Stack/Queue/Deque/Vector/Array/各链表/各缓冲）、哈希与集合
+  （HashMap/HashSet/BitSet/BloomFilter/LRU）、堆与优先队列
+  （Heap/MaxHeap/MinHeap/PriorityQueue）、并查集、树
+  （TreeMap/TreeSet/红黑树/AVL/B树/Trie/伸展树/跳表/线段树/树状数组）、
+  图与矩阵、代数工具（Tuple/Pair/Optional/Variant/Any/Str/Interval/Range）
+  及资源池（Pool——预分配+空闲索引栈、O(1) 借还、地址稳定、容量有界；
+  Arena——bump 分配器）。红黑树/AVL/伸展树为完整平衡实现。删除 `lib/`
+  目录后全部 import 编译运行正常，跨类别功能抽样逐项核对；IRB 44 PASS 零回归。
+  注：`import tuples;`（`tuple` 为保留字）。
+- **`mtg --help` / `-h` / `help` 子命令**：打印完整命令行用法（全部 build 选项、
+  其他子命令与示例），退出码 0；此前三种写法都被误报「子命令缺少文件参数」。
+  README 与参考手册子命令表同步登记。
+- **`tests/cli_smoke.py` CLI 冒烟测试**：覆盖三种帮助写法、源文件缺失 /
+  选项位置错误、`-target` 校验与显式 win64 构建运行，13/13 通过；
+  `make cli-check` 可一键执行。
+- **CLI 选项白名单与拼写建议**：`build` / `precompile` 的全部参数集中登记，
+  未知选项立即报错退出 2 并用编辑距离给出最接近的候选（如 `-oopt` → `-o`、
+  `-targt` → `-target`）；`-o` / `-target` 的取值不得是下一个选项，
+  `-emit-norm:` / `-std:` / `-check=` 缺值即时报错，多余的第二个源文件
+  不再被丢弃；源文件之后写 `--help` 可直接查看用法。
+  `tests/cli_options_check.cpp`（纯 C++）覆盖上述行为，`make cli-options-check`
+  一键验证；README 同步登记。
+- **`mtg check` 只检查不产出**：新增前端检查子命令，复用 build 的
+  read → 方言改写 → 词法 → 语法 → 单态化 → 类型检查流水线，但不做代码生成、
+  不写可执行文件，适合 IDE 实时查错与 CI 只验证不打包。退出码 0/1/2 分别代表
+  通过、源码错误、命令行错误；`--json` 输出包含 `ok`、`phase`、`items`、
+  `modules`、`imports` 与结构化 `error`（错误码、消息、行列、长度），
+  无 ANSI 序列。`check` 有独立选项白名单，`-o` / `-target` 等 build 专属选项
+  会被拒绝并给出拼写建议；`-std:` / `-emit-norm:` 与 `--verbose` 照常可用。
+  `tests/check_command_check.cpp`（纯 C++）覆盖成功/失败/JSON/缺文件/参数错误/
+  无副作用等 41 项断言，`make check-command-check` 一键验证；README 同步登记。
+- **bigint 算术提速**：十进制输出改为按 10^9 分块转换（此前逐位除 10），
+  单 limb 除数走 64/32 硬件除法快路径（此前逐位长除法）。同一编译器 A/B：
+  100! 起始、8 轮平方/除法后打印约 3.9 万位十进制的用例
+  `0.392s → 0.110s`（3.6×）；输出逐字节一致。30 组与 Python 的差分用例
+  （2^n、阶乘、10^9 次幂边界、加减乘除余与负数）28 组全部一致。
+
+- **编译器内建任意精度整数（`bigint` / `巨数` / `大整数`）**：任意精度有符号整数
+  现在是 `mtg` 的**原生类型**，不需要 `import`、不依赖任何 `.wei` 库文件。
+  运行时以位置无关机器码（零外部符号、零 `.text` 重定位）链接进
+  `mtg` 自身，编译时原样发射进目标程序，通过纯数据的 `Ctx`（4 个连续全局槽
+  `{arena_base, arena_end, cur, chunk}`）取得 32 MiB BSS arena。
+  支持 `+ - * / %`、一元负号、与 64 位整型的隐式混合运算、十进制输出；
+  arena 上限约 838 万 limb ≈ 2500 万位十进制（100 万阶乘约 556 万位）。
+  验证：100!（158 位）与 `math.factorial(100)` 逐位一致；2^200 的商与余数精确；
+  IRB `MOD-003-bigint` 改用内建写法后通过。
 - **泛型显式类型实参增强**：`f<int>(x)`、`f<double>(2.5)`、`f<ptr.int>(p)` 等
   内建类型/链式类型名可直接作显式类型实参；新增 `_` 占位符支持"部分显式、
   部分推导"（如 `Pair::first<int, _>(5, 2.5)`）。`generic.wei` 演示同步扩展。
@@ -43,6 +229,26 @@
 
 ### Fixed
 
+- **bigint 一元负号崩溃**：`do.emit::-a`（`a` 为 `bigint`）此前走 64 位
+  `neg rax`，把 `Big*` 指针取负后解引用野指针，进程以 0xC0000005 退出。
+  现在一元 `+/-` 与二元运算一样先判定 bigint 并转发到 `bi_neg`；
+  `a / -7`、`a % -7`、`7 - a` 等混合表达式同步回归。
+- **`-target` 拼写错误静默生成 PE**：`createTarget()` 此前把除 `linux64`
+  之外的任何值都当 `win64`，`-target linu64` 之类拼写错误会「构建成功」
+  却输出 Windows 程序。现解析后校验，只接受 `win64` / `linux64`
+  （大小写不敏感），非法值报错退出 2。
+- **源文件位写成选项时诊断误导**：`mtg build -o` 与
+  `mtg build -o out.exe a.wei` 此前把 `-o` 当源文件，报 E0001
+  「无法打开文件: -o」；现直接报「缺少源文件参数」并给出正确示例。
+- **未知子命令补帮助提示**：用法输出末尾追加 `mtg --help` 指引。
+- **bigint 赋值被 IR 通路接管导致段错误**：`f = f * i;` 在循环体内被
+  `try_ir_assign` 线性化成三地址码，把 `Big*` 当 64 位整数相乘，第二次迭代
+  解引用垃圾指针直接崩溃。现 `AssignStmt` 在 IR 之前先判 bigint，直接把
+  `rax` 里的 `Big*` 存进槽位，并禁用常量折叠与"跳过加载"。
+- **循环特化漏写回 bigint 槽位**：闭式解 / U=4 展开 / 归纳变量 / 寄存器提升 /
+  SIMD 五条通路都把循环变量建模成"值在寄存器、出口写回槽"。`Big*` 走同样路径
+  时写回被漏掉，症状是「循环内输出正确、循环后回到初值」（`100!` 打印出 `1`）。
+  新增 `bodyHasBigInt()` 判定，循环体涉及 bigint 时一律退回通用路径。
 - **CTL-006/007：`for { if { break/continue } }` 误判**：此前 `brk_`/`cont_`
   只在 `while` 通用路径建立，`for` 各特化路径均无循环跳转上下文，`break`/
   `continue` 被误报“必须出现在循环内”。现把 `cont_` 改为 label 栈、新增
@@ -77,6 +283,9 @@
 
 ### Changed
 
+- **任意精度整数由库改为编译器内建**：`doc/wei-examples/bigint.wei` 与
+  `tests/bigint*.wei` 等纯 Wei 库实现已删除，`import bigint;` 不再是受支持的用法
+  （`bigint` 现为保留关键字）。原 `Big::` 前缀 API 由语言级运算符取代。
 - `pause` 现为保留关键字（语句 `do.pause` / 中文 `暂停`）。旧源码中若把
   `pause` 当变量名使用需改名；可用反引号 `` `pause` `` 强制当标识符（§2.3）。
 - 代码生成改为**单遍**：`doBuild` 不再调用第二次 `generate()`。第一遍按
