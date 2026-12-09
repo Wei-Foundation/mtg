@@ -109,6 +109,7 @@ mtg build <文件.wei> [选项]
 | `mtg lint <文件>` | 只读静态分析：25 条规则、源码内抑制、级别过滤 | `--list`、`--explain`、`--json`、`--stats` |
 | `mtg ranges <文件>` | 编译期整数区间证明：溢出 / 除零 / 断言 | `--json`、`--widen=N`、`--list` |
 | `mtg modules <文件>` | 模块体检：导入图、重复导入、别名冲突、未使用导入 | `--json`、`--strict`、`--list-rules`、`--explain CODE` |
+| `mtg cfg <文件>` | 控制流图 / 支配分析：基本块、支配边界、SSA φ、自然循环、圈复杂度、调用图 SCC | `--json`、`--dot`、`--callgraph`、`--stats`、`--threshold=N` |
 | `mtg stats <文件>` | 编译剖析：各阶段耗时、热点阶段、源码规模 | `--json` |
 | `mtg trace <文件>` | 导出 Chrome Trace 时间轴，可在 Perfetto 中查看 | `-o` |
 | `mtg explain <错误码>` | 查看错误码的中英说明与可编译的修复示例 | `--explain` |
@@ -326,6 +327,35 @@ mtg ranges --self-test
 
 退出码 `0` 无发现、`1` 有发现（可用 `--severity` / `--disable` 降噪）、`2` 参数错误。
 它只证明数值性质，不替代 `mtg check` 的语法与类型检查。
+
+### 控制流图与支配分析：`mtg cfg`
+
+编译器基础层（`namespace wei::cfg`，内联在 `src/main.cpp`），把真实 AST 降低成
+**基本块 + 带种类的边**（`seq` / `true` / `false` / `back` / `break` / `continue` /
+`return`），在此之上计算支配集、直接支配者、后支配、支配边界与 SSA φ 候选：
+
+```bash
+mtg cfg a.wei                # 逐块文本报告 + 14 条 C1001..C1014 诊断
+mtg cfg a.wei --json         # 图、df、phi、loop_depth 全部机器可读
+mtg cfg a.wei --dot          # Graphviz DOT：dot -Tpng 直接出图
+mtg cfg a.wei --callgraph    # 调用图：递归 SCC + 从 main 不可达的函数
+mtg cfg --list-rules
+mtg cfg --explain C1003
+mtg cfg --self-test
+```
+
+- **圈复杂度**用 `V(G) = E - N + 2P`，且只在可达子图上计数 —— 全 `return` 的函数
+  不会因出口块孤立而虚增复杂度。
+- **自然循环**由回边（目标支配源）+ 支配关系识别，不用缩进猜测；循环嵌套深度按
+  成员关系逐块累加，并列循环不会互相叠加。
+- **支配边界 / φ** 采用 Cytron 迭代算法，是后续死代码删除、常量传播、循环不变量
+  外提的共同骨架 —— 这些 pass 从此共享同一份控制流事实，不再各自扫 AST。
+- 诊断覆盖不可达块（C1001）、不可规约控制流（C1002）、圈复杂度过高（C1003）、
+  循环外 `break`/`continue`（C1004/C1005）、空函数体（C1006）、循环内返回（C1007）、
+  恒真循环无出口（C1008）、嵌套过深（C1009/C1014）、多返回点（C1010）、不可达尾语句
+  （C1011）、空循环体（C1012）、支配边界汇合密集（C1013）。
+
+退出码 `0` 无 error、`1` 有 error、`2` 参数错误；`--strict` 让 note 也计入失败。
 
 ### 编译剖析：`mtg stats` 与 `mtg trace`
 

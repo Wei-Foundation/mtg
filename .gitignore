@@ -77,3 +77,9 @@ desktop.ini
 /qt-ide/release/installer.res
 /qt-ide/release/*.cab
 /qt-ide/release/*.ddf
+
+# 临时诊断 / 测试产物（2026-12-09 整理）
+/_diag/
+/_gen/
+/tests/_*
+/vendor/a.*

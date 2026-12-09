@@ -1,3 +1,0 @@
-create.mod Main::main() {
-    do { } while (0);
-}

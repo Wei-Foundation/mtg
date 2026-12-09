@@ -6,6 +6,31 @@
 
 ### Added
 
+- **控制流图 / 支配分析引擎 `mtg cfg`（`src/main.cpp` 净增 2143 行）**：
+  新增内联命名空间 `wei::cfg`，把真实 AST 降低成基本块与控制流边，在此之上
+  建成一整套此前缺失的编译器基础层。这不是又一个 CLI 玩具，而是让 dce /
+  constprop / loopopt 等 pass 共享同一份控制流事实的骨架。
+
+  - **图构建**：函数体与模块级语句各自成图；`if` 生成 cond/then/else/join，
+    `while`/`for`/`loop`/`loopN` 生成头结点、体块、出口与回边，`break`/`continue`
+    按循环栈连到正确的目标，`match`/`switch` 生成多路分发。边带种类标记
+    （`seq`/`true`/`false`/`back`/`break`/`continue`/`return`），DOT 里按类着色。
+  - **图算法**：可达性 BFS、支配集与直接支配者（迭代到不动点）、后支配（反图 +
+    虚拟出口）、圈复杂度 `V(G)=E-N+2P`（只在可达子图计数，避免出口孤立虚增）、
+    基于回边 + 支配关系的自然循环、按成员关系逐块累加的循环嵌套深度。
+  - **SSA 基础**：支配边界（Cytron 风格）、从 `create`/`assign` op 收集定义、
+    最小 φ 候选迭代放置。JSON 中每块带 `df` / `phi` / `loop_depth` 三个字段。
+  - **调用图**：从真实 AST 递归收集 `Call::callee`，迭代式 Tarjan 求 SCC
+    （避免源码规模下的递归栈溢出），从 `main` 做可达性标记，识别递归环与
+    不可达函数；`--callgraph` 输出文本 / JSON 视图。
+  - **14 条诊断 C1001..C1014**：不可达块、不可规约流、圈复杂度、循环外 break/
+    continue、空函数体、循环内 return、恒真循环无出口、嵌套过深、多返回点、
+    不可达尾语句、空循环体、支配边界汇合密集。每条带行列、证据与具体修法。
+  - **输出与自检**：text / JSON / Graphviz DOT；`--list-rules`、`--explain CODE`、
+    `--self-test`（覆盖菱形 φ、循环归纳变量 φ、三层真嵌套循环深度、调用图自递归）。
+  - **测试**：新增 `tests/cfg_engine_check.cpp`（纯 C++，30+ 断言）与
+    Makefile `cfg-engine-check` 目标；README 增「控制流图与支配分析」小节。
+
 - **自举源码 `src/bootstrap.wei` 首次通过 stage0 编译（约 1.65 万行 Wei，净增 2449 行）**：
   上一轮把文件从 6005 行堆到 14019 行，但**一次都没有编译过**，所以里面
   积着十几处必然编译失败的问题。这一轮先把「能不能编过」这件事做实，再把

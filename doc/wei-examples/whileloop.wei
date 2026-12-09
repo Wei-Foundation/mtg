@@ -1,9 +1,0 @@
-create.mod Main::main() {
-    create.int i = 1;
-    create.int sum = 0;
-    while (i <= 5) {
-        sum = sum + i;
-        i = i + 1;
-    }
-    do.emit::sum;
-}

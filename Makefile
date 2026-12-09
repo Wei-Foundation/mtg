@@ -47,6 +47,7 @@ RG_TEST := tests/range_engine_check.exe
 DF_TEST := tests/defuse_check.exe
 MS_TEST := tests/memsafe_check.exe
 MD_TEST := tests/modules_check.exe
+CG_TEST := tests/cfg_engine_check.exe
 else
 EC_TEST := tests/error_codes_check
 UN_TEST := tests/undeclared_name_check
@@ -57,9 +58,10 @@ RG_TEST := tests/range_engine_check
 DF_TEST := tests/defuse_check
 MS_TEST := tests/memsafe_check
 MD_TEST := tests/modules_check
+CG_TEST := tests/cfg_engine_check
 endif
 
-.PHONY: all check test bench clean syntax fast release cli-check cli-options-check check-command-check fmt-command-check tokens-command-check outline-command-check error-codes-check undeclared-name-check type-name-check contract-diagnostics-check lint-engine-check range-engine-check defuse-check memsafe-check modules-check
+.PHONY: all check test bench clean syntax fast release cli-check cli-options-check check-command-check fmt-command-check tokens-command-check outline-command-check error-codes-check undeclared-name-check type-name-check contract-diagnostics-check lint-engine-check range-engine-check defuse-check memsafe-check modules-check cfg-engine-check
 
 all: $(TARGET)
 
@@ -179,12 +181,18 @@ modules-check: $(TARGET)
 	$(CXX) $(CPPFLAGS) $(CXXFLAGS) -o $(MD_TEST) tests/modules_check.cpp
 	$(MD_TEST) $(RUN)
 
+# cfg 子命令：真实 AST → CFG → 支配边界 / SSA φ / 自然循环 / 圈复杂度 /
+# 调用图 SCC，14 条 C1001..C1014 诊断与参数校验回归。纯 C++ 实现。
+cfg-engine-check: $(TARGET)
+	$(CXX) $(CPPFLAGS) $(CXXFLAGS) -o $(CG_TEST) tests/cfg_engine_check.cpp
+	$(CG_TEST) $(RUN)
+
 # 全量回归：CLI、统一诊断、错误码手册与三个只读分析器（lint / ranges）。
 # 除 cli-check 需要 Python 外，其余均为纯 C++ 测试程序。
 test: check cli-check cli-options-check check-command-check fmt-command-check \
       tokens-command-check outline-command-check error-codes-check \
       undeclared-name-check type-name-check contract-diagnostics-check \
-      lint-engine-check range-engine-check defuse-check memsafe-check modules-check
+      lint-engine-check range-engine-check defuse-check memsafe-check modules-check cfg-engine-check
 	@echo "[test] 全部回归通过"
 
 # 与 rustc 的冷编译 / 产物体积对照，结果写入 bench/RESULTS.*（默认不入库）。

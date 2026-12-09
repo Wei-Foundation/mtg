@@ -1,1 +1,0 @@
-create.mod Main::main() { create.int a = 1; do.emit::a; }

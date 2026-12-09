@@ -1,6 +1,0 @@
-<RCC>
-  <qresource prefix="/icons">
-    <file alias="appicon.ico">appicon.ico</file>
-    <file alias="appicon.png">appicon.png</file>
-  </qresource>
-</RCC>

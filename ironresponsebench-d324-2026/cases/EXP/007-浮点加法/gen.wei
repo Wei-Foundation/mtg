@@ -1,3 +1,0 @@
-create.mod Main::main() {
-    do.emit::1.5 + 2.5;
-}

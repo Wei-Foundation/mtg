@@ -1,5 +1,0 @@
-create.mod Main::main() {
-    create.int x = compiletime(3 * 4 + 5);
-    do.emit::x;
-    do.emit::compiletime(100 / 4);
-}

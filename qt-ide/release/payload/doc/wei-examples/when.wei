@@ -1,4 +1,0 @@
-create.mod Main::main() {
-    create.int x = 3;
-    when (x > 2) then { do.emit::"big"; } else { do.emit::"small"; }
-}

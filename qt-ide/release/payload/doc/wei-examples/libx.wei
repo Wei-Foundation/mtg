@@ -1,3 +1,0 @@
-export create.mod Lib::triple(int x).int {
-    return x * 3;
-}

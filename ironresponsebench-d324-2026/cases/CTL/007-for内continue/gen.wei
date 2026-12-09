@@ -1,3 +1,0 @@
-create.mod Main::main() {
-    create.int s = 0; for <i>; i <= 5; i++ { if (i == 3) { continue; } s = s + i; } do.emit::s;
-}

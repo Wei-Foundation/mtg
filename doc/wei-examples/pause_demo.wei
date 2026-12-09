@@ -1,8 +1,0 @@
-// 演示：Cmd 风格暂停，请在交互式终端运行（按键不回显，无需回车）
-// 运行：mtg build pause_demo.wei -o pause_demo.exe
-create.mod Main::main() {
-    do.emit::"start";
-    do.pause;
-    do.pause::"自定义提示语！";
-    do.emit::"end";
-}

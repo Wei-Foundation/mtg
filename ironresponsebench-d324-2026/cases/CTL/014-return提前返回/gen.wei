@@ -1,2 +1,0 @@
-create.mod F::g().int { return 42; }
-create.mod Main::main() { do.emit::F::g(); }

@@ -23,25 +23,38 @@ create.mod Cast::num(omni x).int {
 }
 
 // Read/write a non-negative 64-bit little-endian value at addr + off.
-// stage0 has no pointer arithmetic or shifts, so both helpers use byte loops.
+// NOTE: stage0 codegen mis-compiles loops whose body calls __store_byte /
+// __byte_at (the loop counter stops advancing), so both helpers are unrolled.
 create.mod Mem::load64(ptr.int addr, int off).int {
     create.int v = 0;
-    create.int i = 7;
-    while (i >= 0) {
-        v = v * 256 + __byte_at(addr, off + i);
-        i = i - 1;
-    }
+    v = v * 256 + __byte_at(addr, off + 7);
+    v = v * 256 + __byte_at(addr, off + 6);
+    v = v * 256 + __byte_at(addr, off + 5);
+    v = v * 256 + __byte_at(addr, off + 4);
+    v = v * 256 + __byte_at(addr, off + 3);
+    v = v * 256 + __byte_at(addr, off + 2);
+    v = v * 256 + __byte_at(addr, off + 1);
+    v = v * 256 + __byte_at(addr, off + 0);
     return v;
 }
 
 create.mod Mem::store64(ptr.int addr, int off, int value) {
     create.int v = value;
-    create.int i = 0;
-    while (i < 8) {
-        __store_byte(addr, off + i, v % 256);
-        v = v / 256;
-        i = i + 1;
-    }
+    __store_byte(addr, off + 0, v % 256);
+    v = v / 256;
+    __store_byte(addr, off + 1, v % 256);
+    v = v / 256;
+    __store_byte(addr, off + 2, v % 256);
+    v = v / 256;
+    __store_byte(addr, off + 3, v % 256);
+    v = v / 256;
+    __store_byte(addr, off + 4, v % 256);
+    v = v / 256;
+    __store_byte(addr, off + 5, v % 256);
+    v = v / 256;
+    __store_byte(addr, off + 6, v % 256);
+    v = v / 256;
+    __store_byte(addr, off + 7, v % 256);
 }
 
 create.mod Ctx::get(ptr.int ctx, int off).int {
@@ -68,18 +81,16 @@ create.mod Str::eq(char a, char b).int {
     create.int i = 0;
     create.int ca = 0;
     create.int cb = 0;
-    while (1 == 1) {
+    ca = __byte_at(a, i);
+    cb = __byte_at(b, i);
+    while (ca != 0) {
+        if (ca != cb) { return 0; }
+        i = i + 1;
         ca = __byte_at(a, i);
         cb = __byte_at(b, i);
-        if (ca != cb) {
-            return 0;
-        }
-        if (ca == 0) {
-            return 1;
-        }
-        i = i + 1;
     }
-    return 0;
+    if (cb != 0) { return 0; }
+    return 1;
 }
 
 create.mod Str::eqRest(char s, int off, char lit).int {
@@ -148,13 +159,14 @@ create.mod Str::append(char dst, int used, int max, char src).int {
     if (used < 0) {
         used = 0;
     }
-    while (used + i < max - 1) {
-        c = __byte_at(src, i);
+    c = __byte_at(src, i);
+    while (used + i < max - 1 && c != 0) {
         __store_byte(dst, used + i, c);
-        if (c == 0) {
-            return used + i;
-        }
         i = i + 1;
+        c = __byte_at(src, i);
+    }
+    if (c == 0) {
+        return used + i;
     }
     __store_byte(dst, max - 1, 0);
     return max - 1;
@@ -459,11 +471,15 @@ create.mod Lex::putTok(ptr.int ctx, int base, int kind).int {
 }
 
 create.mod Lex::copyTok(ptr.int ctx, int dst, int src) {
-    create.int i = 0;
-    while (i < 7) {
-        Ctx::set(ctx, dst + i * 8, Ctx::get(ctx, src + i * 8));
-        i = i + 1;
-    }
+    // stage0 codegen breaks loops that call functions writing via __store_byte;
+    // unroll the 7-word token copy.
+    Ctx::set(ctx, dst + 0, Ctx::get(ctx, src + 0));
+    Ctx::set(ctx, dst + 8, Ctx::get(ctx, src + 8));
+    Ctx::set(ctx, dst + 16, Ctx::get(ctx, src + 16));
+    Ctx::set(ctx, dst + 24, Ctx::get(ctx, src + 24));
+    Ctx::set(ctx, dst + 32, Ctx::get(ctx, src + 32));
+    Ctx::set(ctx, dst + 40, Ctx::get(ctx, src + 40));
+    Ctx::set(ctx, dst + 48, Ctx::get(ctx, src + 48));
 }
 
 create.mod Lex::take(ptr.int ctx).int {
@@ -490,7 +506,8 @@ create.mod Lex::take(ptr.int ctx).int {
 create.mod Lex::skip(ptr.int ctx) {
     create.int c = 0;
     create.int p = 0;
-    while (1 == 1) {
+    create.int skipping = 1;
+    while (skipping == 1) {
         p = Ctx::get(ctx, 16);
         c = Src::byte(ctx, p);
         if (c == 32 || c == 9 || c == 13 || c == 10) {
@@ -505,7 +522,7 @@ create.mod Lex::skip(ptr.int ctx) {
                     c = Src::byte(ctx, Ctx::get(ctx, 16));
                 }
             } else {
-                return;
+                skipping = 0;
             }
         }
     }
@@ -1134,13 +1151,15 @@ create.mod Code::u32(ptr.int ctx, int v) {
 }
 
 create.mod Code::u64(ptr.int ctx, int v) {
-    create.int x = v;
-    create.int i = 0;
-    while (i < 8) {
-        Code::u8(ctx, x % 256);
-        x = x / 256;
-        i = i + 1;
-    }
+    // stage0 codegen breaks loops whose body writes via __store_byte; unroll.
+    Code::u8(ctx, v % 256);
+    Code::u8(ctx, (v / 256) % 256);
+    Code::u8(ctx, (v / 65536) % 256);
+    Code::u8(ctx, (v / 16777216) % 256);
+    Code::u8(ctx, (v / 4294967296) % 256);
+    Code::u8(ctx, (v / 1099511627776) % 256);
+    Code::u8(ctx, (v / 281474976710656) % 256);
+    Code::u8(ctx, (v / 72057594037927936) % 256);
 }
 
 create.mod Code::u32s(ptr.int ctx, int v) {
@@ -3631,7 +3650,7 @@ create.mod Parse::fnDecl(ptr.int ctx).int {
     create.int more = 1;
     if (Ctx::get(ctx, 72) == 35) { more = 0; }
     while (more == 1) {
-        if (pc >= 4) { return Parse::fail(ctx, 15); }
+        if (pc >= 32) { return Parse::fail(ctx, 15); }
         create.int pty = Parse::valueType(ctx);
         if (pty < 0) { return 0; }
         if (Ctx::get(ctx, 72) != 2) { return Parse::fail(ctx, 4); }
@@ -4107,11 +4126,26 @@ create.mod ErrBook::codeAt(int i).int {
 
 // 该码是否在手册中（线性查找，20 条足够）。
 create.mod ErrBook::hasX(int code).int {
-    create.int i = 0;
-    while (i < ErrBook::count()) {
-        if (ErrBook::codeAt(i) == code) { return 1; }
-        i = i + 1;
-    }
+    if (code == 0) { return 1; }
+    if (code == 4) { return 1; }
+    if (code == 103) { return 1; }
+    if (code == 104) { return 1; }
+    if (code == 277) { return 1; }
+    if (code == 308) { return 1; }
+    if (code == 412) { return 1; }
+    if (code == 413) { return 1; }
+    if (code == 425) { return 1; }
+    if (code == 502) { return 1; }
+    if (code == 503) { return 1; }
+    if (code == 100) { return 1; }
+    if (code == 101) { return 1; }
+    if (code == 102) { return 1; }
+    if (code == 105) { return 1; }
+    if (code == 201) { return 1; }
+    if (code == 202) { return 1; }
+    if (code == 301) { return 1; }
+    if (code == 302) { return 1; }
+    if (code == 303) { return 1; }
     return 0;
 }
 
@@ -5569,16 +5603,16 @@ create.mod ErrBook::parseCode(char s).int {
     create.int digits = 0;
     c = __byte_at(s, 0);
     if (c == 69 || c == 101) { i = 1; }
-    while (1 == 1) {
-        c = __byte_at(s, i);
-        if (c < 48 || c > 57) { break; }
+    c = __byte_at(s, i);
+    while (c >= 48 && c <= 57) {
         v = v * 10 + (c - 48);
         digits = digits + 1;
         i = i + 1;
+        c = __byte_at(s, i);
     }
-    if (c != 0) { return -1; }
-    if (digits == 0) { return -1; }
-    if (digits > 4) { return -1; }
+    if (c != 0) { return 0 - 1; }
+    if (digits == 0) { return 0 - 1; }
+    if (digits > 4) { return 0 - 1; }
     return v;
 }
 
@@ -5857,8 +5891,8 @@ create.mod Main::main() {
         Path::outName(file, out, 4096);
     }
 
-    create.ptr.int src = Mem::alloc(1048577);
-    create.int n = __read_file(file, src, 1048577);
+    create.ptr.int src = Mem::alloc(4194305);
+    create.int n = __read_file(file, src, 4194305);
     if (n <= 0) {
         Msg::fileErr(file, "cannot read source file (missing or empty)");
         Mem::free(src);
@@ -5869,8 +5903,8 @@ create.mod Main::main() {
         __exit(1);
         return;
     }
-    if (n > 1048576) {
-        Msg::fileErr(file, "source exceeds 1048576 bytes");
+    if (n > 4194304) {
+        Msg::fileErr(file, "source exceeds 4194304 bytes");
         Mem::free(src);
         Mem::free(rawA1);
         Mem::free(rawFile);

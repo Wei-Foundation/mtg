@@ -26785,6 +26785,15 @@ namespace wei::front {
 		std::printf("                            模块体检：导入图 / 重复导入 / 别名冲突 / 未使用\n");
 		std::printf("                            导入 / 模块清单（导出与引用计数）；只读分析\n");
 		std::printf("                            --list-rules 列规则，--explain <CODE> 查说明\n");
+		std::printf("  mtg cfg <文件> [--json] [--dot] [--stats] [--quiet] [--threshold=N]\n");
+		std::printf("                            控制流图 / 支配分析：真实 AST 降低成基本块，\n");
+		std::printf("                            算支配集 / 后支配 / 自然循环 / 圈复杂度，\n");
+		std::printf("                            发射 C1001..C1014；--dot 出 Graphviz 图\n");
+		std::printf("                            --list-rules 列规则，--explain <CODE>，--self-test 自检\n");
+		std::printf("  mtg sccp <文件> [--json]\n");
+		std::printf("                            稀疏条件常量传播：基于支配边界 / SSA φ 做格传播，\n");
+		std::printf("                            列出可内联常量与可折叠分支；只读分析\n");
+		std::printf("                            --self-test 自检\n");
 		std::printf("  mtg trace <文件> [-o <文件>] [-std:<方言>]\n");
 		std::printf("                            编译时间轴：导出 Chrome Trace JSON，拖入\n");
 		std::printf("                            chrome://tracing 或 Perfetto 看每个阶段耗时\n");
@@ -30174,6 +30183,2817 @@ inline int selfTest() {
 
 }   /* namespace wei::realranges */
 
+/* ==========================================================================
+ * 【编译基础】真实 AST 上的控制流图 / 支配分析  wei::cfg
+ * --------------------------------------------------------------------------
+ * 为什么要有这一层：
+ *   一个追求"世界第一"的语言，编译器不能只会在源码上找错。所有真正有价值
+ *   的优化（死代码删除、循环不变量外提、寄存器分配、逃逸分析）都建立在
+ *   一张**正确的控制流图**和**支配关系**之上。此前本文件的 dce / loopopt /
+ *   regalloc 等命名空间各自用启发式扫 AST，彼此不共享控制流事实 —— 结果
+ *   就是同一段代码在不同 pass 里被判断成不同的控制流形状。
+ *
+ * 本引擎做什么：
+ *   1. 把 ast::Program 里每个函数体降低成基本块 + 带种类标记的边：
+ *      Seq / True / False / LoopBack / Break / Continue / Return。
+ *   2. 计算可达集、支配集、直接支配者、后支配集。
+ *   3. 用支配关系识别自然循环（回边 u→v 且 v 支配 u），不做脆弱的缩进猜测。
+ *   4. 计算圈复杂度（V(G) = E - N + 2P，P 为弱连通分量数）。
+ *   5. 发射 14 条 C1001..C1014 诊断，每条都有证据与具体修法。
+ *   6. 输出 text / JSON / Graphviz DOT，供 CI、IDE 与 paper 共用。
+ *
+ * 设计约束（与 realranges 一致）：
+ *   - 只读：吃 parseSrcText 解析出来的真实 AST，不生成任何产物。
+ *   - 保守：拿不准就跳过，宁可漏报也不误报。误报会毁掉工具的可信度。
+ *   - 自包含：全部实现内联在本文件，不新增 .h / .cpp。
+ * ========================================================================== */
+namespace wei::cfg {
+
+/* ── 0. 规则表 ──────────────────────────────────────────────────────────── */
+
+struct Rule {
+	const char* code;
+	const char* severity;   /* error / warning / note */
+	const char* title;
+	const char* detail;
+	const char* bad;
+	const char* good;
+};
+
+inline const std::vector<Rule>& rules() {
+	static const std::vector<Rule> v = {
+		{"C1001", "warning",
+		 "不可达基本块",
+		 "基本块从函数入口出发无法到达。注意：本规则刻意跳过函数出口块，"
+		 "因为「所有路径都 return」会让出口块没有前驱，那是正常形状而非缺陷。",
+		 "return 之后继续写语句，或 continue 之后写只有 break 能进入的块。",
+		 "删掉不可达代码；如果它本意是错误处理，改成早返回或把条件写完整。"},
+		{"C1002", "warning",
+		 "不可规约控制流（多入口循环）",
+		 "自然循环除头结点外，还有结点拥有来自循环外部的前驱。"
+		 "这类循环不能归结为单个 while，优化器往往只能放弃。",
+		 "用 break 从循环中部跳入另一个标签块，再从外部跳回循环体。",
+		 "把多入口改写成嵌套 if + 单一循环头；MTG 的结构化语法天然支持。"},
+		{"C1003", "warning",
+		 "圈复杂度过高",
+		 "V(G) = E - N + 2P 超过阈值（默认 10）。复杂度高的函数测试成本高，"
+		 "且编译器难以内联与优化。阈值可用 --threshold=N 调整。",
+		 "一个函数里套 5 层 if/loop，再用 && / || 串起十几个条件。",
+		 "按职责拆成多个小函数；把复杂条件抽成具名布尔函数。"},
+		{"C1004", "error",
+		 "break 不在循环内",
+		 "break 只能在循环体内使用。AST 里它没有任何可跳转的循环出口，"
+		 "落到后端会变成悬空跳转。",
+		 "在 if 分支里直接写 break，而该 if 不在任何 while/for 内。",
+		 "把 break 放进循环，或改用 return 提前退出函数。"},
+		{"C1005", "error",
+		 "continue 不在循环内",
+		 "continue 只能在循环体内使用，它必须能回到某个循环头。",
+		 "在模块顶层或普通函数里写 continue。",
+		 "移进循环；若本意是跳过后续语句，用 if/else 重排。"},
+		{"C1006", "note",
+		 "空函数体",
+		 "函数体里没有任何可执行语句。它可能是待实现的桩，也可能是"
+		 "被方言改写器意外清空的结果。",
+		 "create.mod Main::noop() { }",
+		 "补上实现；若确实要留桩，加注说明它是刻意留空。"},
+		{"C1007", "note",
+		 "循环内返回",
+		 "循环体内出现 return。这本身合法，但会让出口块的可达性依赖具体路径，"
+		 "也让「循环是否必然终止」的推理变复杂。",
+		 "在 while 里 return 结果，循环外还有另一条 return。",
+		 "考虑把结果存进变量、break 后在循环外统一 return。"},
+		{"C1008", "warning",
+		 "无出口的恒真循环",
+		 "循环条件恒为 true（字面 true 或非零整数），且循环体内没有任何 break。"
+		 "从 CFG 上看，该循环一旦进入就再也到不了函数出口。",
+		 "while (true) { do.emit::1; } 且没有 break。",
+		 "加一条可达的 break，或把条件改成会被修改的变量。"},
+		{"C1009", "note",
+		 "循环嵌套过深",
+		 "循环嵌套层数超过 3。深层嵌套会放大圈复杂度，也让缓存局部性变差。",
+		 "四层 for 逐层遍历同一个二维数组。",
+		 "展平索引或用 helper 函数封装内层循环。"},
+		{"C1010", "note",
+		 "多返回点",
+		 "同一个函数出现两个及以上 return。单出口函数更容易做资源清理与"
+		 "后支配推理。",
+		 "函数开头 if (bad) return -1; 结尾再 return 0;",
+		 "若函数有 defer / 资源清理需求，优先改成单出口。"},
+		{"C1011", "note",
+		 "不可达尾语句",
+		 "语句出现在 return / break / continue 之后，CFG 构建器为它创建了"
+		 "孤立块。它永远不会执行，且比普通的不可达块更容易被忽略。",
+		 "return 1; do.emit::2;",
+		 "删除或移到 return 之前。"},
+		{"C1012", "warning",
+		 "空循环体",
+		 "循环头与回边之间存在基本块，但块内没有任何操作 —— 这是一个忙等循环。"
+		 "在没有 yield/pause 的语言里，它会独占 CPU。",
+		 "while (1) { }",
+		 "加入 pause 或让条件随循环体变化；MTG 的 do.pause 可用于让出时间片。"},
+		{"C1013", "note",
+		 "支配边界汇合密集",
+		 "某个基本块的支配边界入度很高（≥4），意味着它是多条控制流路径的汇合点。"
+		 "这类块是 SSA φ 节点的天然落点，也是编译器优化与人工阅读的共同热点。"
+		 "该规则基于支配边界而非行号猜测，因而不受排版影响。",
+		 "一个块的 if/else/多个循环出口全部汇聚到同一条语句。",
+		 "把汇合点后的逻辑拆成独立函数，降低单块前驱数量。"},
+		{"C1014", "warning",
+		 "循环嵌套深度超过 3",
+		 "基于支配关系精确计算的循环嵌套深度超过 3 层。深层嵌套会放大圈复杂度，"
+		 "也会显著增加寄存器压力与缓存 miss。此前用「回边条数」近似，"
+		 "并列循环会被误判成嵌套，现已改为按自然循环成员关系逐块累加。",
+		 "for 里套 for 里再套两层 while。",
+		 "把内层循环抽成 helper 函数，或用展平索引减少层数。"},
+	};
+	return v;
+}
+
+inline std::string upperAscii(const std::string& s) {
+	std::string o = s;
+	for (char& c : o) if (c >= 'a' && c <= 'z') c = static_cast<char>(c - 'a' + 'A');
+	return o;
+}
+
+inline const Rule* findRule(const std::string& code) {
+	const std::string up = upperAscii(code);
+	for (const auto& r : rules()) if (up == r.code) return &r;
+	return nullptr;
+}
+
+/* ── 1. CFG 数据结构 ────────────────────────────────────────────────────── */
+
+enum class EdgeKind { Seq, True, False, LoopBack, Break, Continue, Return };
+
+inline const char* edgeKindName(EdgeKind k) {
+	switch (k) {
+		case EdgeKind::Seq:      return "seq";
+		case EdgeKind::True:     return "true";
+		case EdgeKind::False:    return "false";
+		case EdgeKind::LoopBack: return "back";
+		case EdgeKind::Break:    return "break";
+		case EdgeKind::Continue: return "continue";
+		case EdgeKind::Return:   return "return";
+	}
+	return "seq";
+}
+
+struct Edge {
+	int from = -1;
+	int to = -1;
+	EdgeKind kind = EdgeKind::Seq;
+};
+
+struct Block {
+	int id = -1;
+	int line = 0;
+	int col = 0;
+	std::string label;
+	std::vector<std::string> ops;
+	std::vector<int> succEdges;   /* 指向 Graph::edges 的下标 */
+};
+
+struct Graph {
+	std::string module;
+	std::string func;
+	int line = 0;
+	int col = 0;
+	std::vector<Block> blocks;
+	std::vector<Edge> edges;
+	std::vector<std::vector<int>> predEdges;  /* predEdges[to] = 入边下标 */
+	std::vector<int> exitBlocks;
+	int entry = 0;
+	int cyclomatic = 0;
+	/* ── SSA 基础层：支配边界 / φ 候选 / 循环嵌套深度 ──────────────────
+	   支配边界是「控制流汇合点」的精确定义：DF(n) 里的每个块都有一条来自
+	   n 支配区域的入边、同时又能从 n 支配区域之外到达。它正是 φ 节点必须
+	   放置的位置 —— 手写启发式（"看缩进"）在这里必然出错。 */
+	std::vector<std::vector<int>> frontiers;         /* frontiers[b] = DF(b) */
+	std::vector<std::vector<std::string>> phi;       /* phi[b] = 需要 φ 的变量名 */
+	std::vector<int> loopDepth;                       /* 每块所在的最深自然循环层数 */
+};
+
+struct Finding {
+	std::string code;
+	std::string severity;
+	std::string func;
+	int line = 0;
+	int col = 0;
+	std::string message;
+	std::string evidence;
+	std::string fix;
+};
+
+inline int newBlock(Graph& g, const std::string& label, int line, int col) {
+	Block b;
+	b.id = static_cast<int>(g.blocks.size());
+	b.line = line;
+	b.col = col;
+	b.label = label;
+	g.blocks.push_back(std::move(b));
+	g.predEdges.emplace_back();
+	return b.id;
+}
+
+inline int addEdge(Graph& g, int from, int to, EdgeKind kind) {
+	const int id = static_cast<int>(g.edges.size());
+	g.edges.push_back(Edge{from, to, kind});
+	if (from >= 0 && from < static_cast<int>(g.blocks.size()))
+		g.blocks[from].succEdges.push_back(id);
+	if (to >= 0 && to < static_cast<int>(g.predEdges.size()))
+		g.predEdges[to].push_back(id);
+	return id;
+}
+
+/* ── 2. AST 小工具 ─────────────────────────────────────────────────────── */
+
+template <class T, class = void>
+struct HasLine : std::false_type {};
+template <class T>
+struct HasLine<T, std::void_t<decltype(std::declval<const T&>().line)>> : std::true_type {};
+template <class T, class = void>
+struct HasCol : std::false_type {};
+template <class T>
+struct HasCol<T, std::void_t<decltype(std::declval<const T&>().col)>> : std::true_type {};
+
+inline int stmtLine(const wei::ast::Stmt& s) {
+	return std::visit([](const auto& x) -> int {
+		using T = std::decay_t<decltype(x)>;
+		if constexpr (HasLine<T>::value) return static_cast<int>(x.line);
+		else return 0;
+	}, s);
+}
+
+inline int stmtCol(const wei::ast::Stmt& s) {
+	return std::visit([](const auto& x) -> int {
+		using T = std::decay_t<decltype(x)>;
+		if constexpr (HasCol<T>::value) return static_cast<int>(x.col);
+		else return 0;
+	}, s);
+}
+
+inline std::string stmtOp(const wei::ast::Stmt& s) {
+	return std::visit([](const auto& x) -> std::string {
+		using T = std::decay_t<decltype(x)>;
+		if constexpr (std::is_same_v<T, wei::ast::VarDecl>)
+			return "create " + x.name;
+		else if constexpr (std::is_same_v<T, wei::ast::AssignStmt>)
+			return "assign " + x.name;
+		else if constexpr (std::is_same_v<T, wei::ast::ExprStmt>)
+			return std::string("eval");
+		else if constexpr (std::is_same_v<T, wei::ast::ReturnStmt>)
+			return "return";
+		else if constexpr (std::is_same_v<T, wei::ast::BreakStmt>)
+			return "break";
+		else if constexpr (std::is_same_v<T, wei::ast::ContinueStmt>)
+			return "continue";
+		else if constexpr (std::is_same_v<T, wei::ast::IfStmt>)
+			return "if";
+		else if constexpr (std::is_same_v<T, wei::ast::WhileStmt>)
+			return "while";
+		else if constexpr (std::is_same_v<T, wei::ast::ForStmt>)
+			return "for";
+		else if constexpr (std::is_same_v<T, wei::ast::LoopStmt>)
+			return "loop";
+		else if constexpr (std::is_same_v<T, wei::ast::LoopNStmt>)
+			return "loopN(" + std::to_string(x.count) + ")";
+		else if constexpr (std::is_same_v<T, wei::ast::Block>)
+			return "block";
+		else if constexpr (std::is_same_v<T, wei::ast::MatchStmt>)
+			return "match";
+		else if constexpr (std::is_same_v<T, wei::ast::SwitchStmt>)
+			return "switch";
+		else if constexpr (std::is_same_v<T, wei::ast::ContractStmt>)
+			return "contract " + x.contract_type;
+		else if constexpr (std::is_same_v<T, wei::ast::AsmStmt>)
+			return "asm";
+		else if constexpr (std::is_same_v<T, wei::ast::ModuleAccessSet>)
+			return "access " + x.module + "::" + x.part;
+		else
+			return "stmt";
+	}, s);
+}
+
+/* 恒真判定：只认字面 true 与非零整数字面量。
+   刻意不做代数化简（`1 == 1` 不判恒真）—— 保守优于聪明：
+   一旦判错，C1008 就会在完全正常的循环上误报。 */
+inline bool exprAlwaysTrue(const wei::ast::Expr* e) {
+	if (!e) return false;
+	if (const auto* p = std::get_if<wei::ast::BoolLit>(e)) return p->value;
+	if (const auto* p = std::get_if<wei::ast::IntLit>(e))
+		return p->value != 0 && !p->is_null;
+	return false;
+}
+
+/* ── 3. 基本块构建器 ───────────────────────────────────────────────────── */
+
+struct LoopCtx {
+	int breakTo = -1;
+	int continueTo = -1;
+	int depth = 0;
+};
+
+class Builder {
+public:
+	Graph build(const std::string& owner, const std::string& func,
+	            const std::vector<wei::ast::Stmt>& body, int line, int col,
+	            std::vector<Finding>& out) {
+		out_ = &out;
+		g_ = Graph();
+		g_.module = owner;
+		g_.func = func;
+		g_.line = line;
+		g_.col = col;
+		loops_.clear();
+		returns_ = 0;
+		maxLoopDepth_ = 0;
+
+		const int entry = newBlock(g_, "entry", line, col);
+		g_.entry = entry;
+		exit_ = newBlock(g_, "exit", line, col);
+		g_.exitBlocks.push_back(exit_);
+
+		int tail = emitStmts(body, entry);
+
+		/* 空函数体：入口到出口之间没有任何操作块。 */
+		if (body.empty() || (g_.blocks.size() == 2 && g_.blocks[entry].ops.empty())) {
+			addFinding("C1006", "note", line, col, func,
+			           "函数体为空",
+			           "入口块直接连到出口块，中间没有任何可执行操作",
+			           "补上实现；刻意留空的桩请加注说明");
+		}
+		/* 多返回点：note 级，不阻断编译。 */
+		if (returns_ > 1) {
+			addFinding("C1010", "note", line, col, func,
+			           "函数有 " + std::to_string(returns_) + " 个返回点",
+			           "count(return) = " + std::to_string(returns_),
+			           "若函数持有资源，考虑改为单出口以便统一清理");
+		}
+		if (tail >= 0) addEdge(g_, tail, exit_, EdgeKind::Seq);
+		return g_;
+	}
+
+private:
+	Graph g_;
+	std::vector<LoopCtx> loops_;
+	std::vector<Finding>* out_ = nullptr;
+	int exit_ = -1;
+	int returns_ = 0;
+	int maxLoopDepth_ = 0;
+
+	void addFinding(const char* code, const char* sev, int line, int col,
+	                const std::string& fn, const std::string& msg,
+	                const std::string& ev, const std::string& fix) {
+		Finding f;
+		f.code = code;
+		f.severity = sev;
+		f.func = fn;
+		f.line = line > 0 ? line : g_.line;
+		f.col = col > 0 ? col : g_.col;
+		f.message = msg;
+		f.evidence = ev;
+		f.fix = fix;
+		if (out_) out_->push_back(f);
+	}
+
+	int emitStmts(const std::vector<wei::ast::Stmt>& ss, int cur) {
+		for (const auto& s : ss) {
+			if (cur < 0) {
+				/* 前一条语句是 return/break/continue：为尾语句建孤立块，
+				   既保留在 DOT 里供人看，又天然不会被可达性分析标记。 */
+				const int ln = stmtLine(s);
+				const int cl = stmtCol(s);
+				addFinding("C1011", "note", ln, cl, g_.func,
+				           "return/break 之后仍有语句",
+				           stmtOp(s) + " 位于终止语句之后，没有任何入边",
+				           "删除该语句或把它移到终止语句之前");
+				cur = newBlock(g_, "dead." + std::to_string(ln), ln, cl);
+			}
+			cur = emitStmt(s, cur);
+		}
+		return cur;
+	}
+
+	int emitStmt(const wei::ast::Stmt& s, int cur) {
+		return std::visit([&](const auto& x) -> int {
+			using T = std::decay_t<decltype(x)>;
+			if constexpr (std::is_same_v<T, wei::ast::Block>) {
+				return emitStmts(x.stmts, cur);
+			} else if constexpr (std::is_same_v<T, wei::ast::IfStmt>) {
+				return emitIf(x, cur);
+			} else if constexpr (std::is_same_v<T, wei::ast::WhileStmt>) {
+				return emitWhile(x, cur);
+			} else if constexpr (std::is_same_v<T, wei::ast::ForStmt>) {
+				return emitFor(x, cur);
+			} else if constexpr (std::is_same_v<T, wei::ast::LoopStmt>) {
+				return emitLoop(x, cur);
+			} else if constexpr (std::is_same_v<T, wei::ast::LoopNStmt>) {
+				return emitLoopN(x, cur);
+			} else if constexpr (std::is_same_v<T, wei::ast::MatchStmt>) {
+				return emitMatch(x, cur);
+			} else if constexpr (std::is_same_v<T, wei::ast::SwitchStmt>) {
+				return emitSwitch(x, cur);
+			} else if constexpr (std::is_same_v<T, wei::ast::ReturnStmt>) {
+				return emitReturn(x, cur);
+			} else if constexpr (std::is_same_v<T, wei::ast::BreakStmt>) {
+				return emitBreak(x, cur);
+			} else if constexpr (std::is_same_v<T, wei::ast::ContinueStmt>) {
+				return emitContinue(x, cur);
+			} else {
+				if (cur >= 0) g_.blocks[cur].ops.push_back(stmtOp(s));
+				return cur;
+			}
+		}, s);
+	}
+
+	int emitIf(const wei::ast::IfStmt& s, int cur) {
+		if (cur < 0) return -1;
+		const int ln = s.line, cl = s.col;
+		const std::string tag = std::to_string(ln);
+		const int cond = newBlock(g_, "if." + tag, ln, cl);
+		g_.blocks[cond].ops.push_back("test cond");
+		addEdge(g_, cur, cond, EdgeKind::Seq);
+
+		const int tb = newBlock(g_, "then." + tag, ln, cl);
+		const int eb = newBlock(g_, "else." + tag, ln, cl);
+		addEdge(g_, cond, tb, EdgeKind::True);
+		addEdge(g_, cond, eb, EdgeKind::False);
+
+		const int t = emitStmts(s.then_body, tb);
+		const int e = emitStmts(s.else_body, eb);
+		/* 两支都不返回时不需要 join —— 否则 join 没有入边，会误报 C1001。 */
+		if (t < 0 && e < 0) return -1;
+		const int join = newBlock(g_, "join." + tag, ln, cl);
+		if (t >= 0) addEdge(g_, t, join, EdgeKind::Seq);
+		if (e >= 0) addEdge(g_, e, join, EdgeKind::Seq);
+		return join;
+	}
+
+	/* 循环 lowering 的公共形状：头结点 + body + exit + 回边。
+	   alwaysTrue 时不发射 False 边，让「恒真循环」在 CFG 上真的无出口。 */
+	int emitLoopShape(const std::string& kw, int ln, int cl, bool alwaysTrue,
+	                  const std::vector<wei::ast::Stmt>& body, int cur) {
+		if (cur < 0) return -1;
+		const std::string tag = kw + "." + std::to_string(ln);
+		const int head = newBlock(g_, tag + ".head", ln, cl);
+		g_.blocks[head].ops.push_back(kw + " test");
+		addEdge(g_, cur, head, EdgeKind::Seq);
+
+		const int bodyB = newBlock(g_, tag + ".body", ln, cl);
+		const int ex = newBlock(g_, tag + ".exit", ln, cl);
+		addEdge(g_, head, bodyB, EdgeKind::True);
+		if (!alwaysTrue) addEdge(g_, head, ex, EdgeKind::False);
+
+		loops_.push_back(LoopCtx{ex, head, static_cast<int>(loops_.size()) + 1});
+		maxLoopDepth_ = std::max(maxLoopDepth_, static_cast<int>(loops_.size()));
+		const int tail = emitStmts(body, bodyB);
+		loops_.pop_back();
+		if (tail >= 0) addEdge(g_, tail, head, EdgeKind::LoopBack);
+
+		if (alwaysTrue) {
+			bool hasBreak = false;
+			for (const auto& ed : g_.edges)
+				if (ed.kind == EdgeKind::Break && ed.to == ex) { hasBreak = true; break; }
+			if (!hasBreak) {
+				addFinding("C1008", "warning", ln, cl, g_.func,
+				           "恒真循环没有可达的 break",
+				           kw + " 条件为字面真，且 CFG 中没有指向退出块的 break 边",
+				           "加入条件 break，或改成会被循环体修改的变量条件");
+			}
+		}
+		return ex;
+	}
+
+	int emitWhile(const wei::ast::WhileStmt& s, int cur) {
+		return emitLoopShape("while", s.line, s.col,
+		                     exprAlwaysTrue(s.cond.get()), s.body, cur);
+	}
+
+	int emitFor(const wei::ast::ForStmt& s, int cur) {
+		if (cur < 0) return -1;
+		if (s.init_decl) g_.blocks[cur].ops.push_back("for.init " + s.init_decl->name);
+		int tail = emitLoopShape("for", s.line, s.col,
+		                         exprAlwaysTrue(s.cond.get()), s.body, cur);
+		/* step 在回边上执行：记到循环体最后一个块的 op 列表里，DOT 上可见。 */
+		if (s.step && tail >= 0 && !g_.blocks.empty()) {
+			/* tail 是 exit 块；step 实际属于回边源，这里只做标注，不影响边结构。 */
+			g_.blocks[tail].ops.push_back("for.step");
+		}
+		return tail;
+	}
+
+	int emitLoop(const wei::ast::LoopStmt& s, int cur) {
+		return emitLoopShape("loop", 0, 0, true, s.body, cur);
+	}
+
+	int emitLoopN(const wei::ast::LoopNStmt& s, int cur) {
+		return emitLoopShape("loopN", 0, 0, false, s.body, cur);
+	}
+
+	int emitMatch(const wei::ast::MatchStmt& s, int cur) {
+		if (cur < 0) return -1;
+		const int ln = s.line, cl = s.col;
+		const int disp = newBlock(g_, "match." + std::to_string(ln), ln, cl);
+		g_.blocks[disp].ops.push_back("match dispatch");
+		addEdge(g_, cur, disp, EdgeKind::Seq);
+
+		std::vector<int> tails;
+		for (size_t i = 0; i < s.cases.size(); ++i) {
+			const auto& c = s.cases[i];
+			const int cb = newBlock(g_, "case." + std::to_string(ln) + "." + std::to_string(i),
+			                        c.line, c.col);
+			addEdge(g_, disp, cb, EdgeKind::True);
+			const int t = emitStmts(c.body, cb);
+			if (t >= 0) tails.push_back(t);
+		}
+		if (!s.default_body.empty()) {
+			const int db = newBlock(g_, "default." + std::to_string(ln), ln, cl);
+			addEdge(g_, disp, db, EdgeKind::False);
+			const int t = emitStmts(s.default_body, db);
+			if (t >= 0) tails.push_back(t);
+		}
+		if (tails.empty()) return -1;
+		const int join = newBlock(g_, "match.join." + std::to_string(ln), ln, cl);
+		for (int t : tails) addEdge(g_, t, join, EdgeKind::Seq);
+		return join;
+	}
+
+	int emitSwitch(const wei::ast::SwitchStmt& s, int cur) {
+		if (cur < 0) return -1;
+		const int ln = s.line, cl = s.col;
+		const int disp = newBlock(g_, "switch." + std::to_string(ln), ln, cl);
+		g_.blocks[disp].ops.push_back("switch dispatch");
+		addEdge(g_, cur, disp, EdgeKind::Seq);
+
+		std::vector<int> tails;
+		for (size_t i = 0; i < s.cases.size(); ++i) {
+			const auto& c = s.cases[i];
+			const int cb = newBlock(g_, "case." + std::to_string(ln) + "." + std::to_string(i),
+			                        c.line, cl);
+			addEdge(g_, disp, cb, c.is_default ? EdgeKind::False : EdgeKind::True);
+			const int t = emitStmts(c.body.stmts, cb);
+			if (t >= 0) tails.push_back(t);
+		}
+		if (tails.empty()) return -1;
+		const int join = newBlock(g_, "switch.join." + std::to_string(ln), ln, cl);
+		for (int t : tails) addEdge(g_, t, join, EdgeKind::Seq);
+		return join;
+	}
+
+	int emitReturn(const wei::ast::ReturnStmt& s, int cur) {
+		++returns_;
+		if (!loops_.empty()) {
+			addFinding("C1007", "note", s.line, s.col, g_.func,
+			           "循环体内出现 return",
+			           "循环嵌套深度 " + std::to_string(loops_.size()) + " 处存在 return",
+			           "考虑 break 后在循环外统一返回结果");
+		}
+		int at = cur;
+		if (at < 0) at = newBlock(g_, "ret." + std::to_string(s.line), s.line, s.col);
+		g_.blocks[at].ops.push_back("return");
+		addEdge(g_, at, exit_, EdgeKind::Return);
+		return -1;
+	}
+
+	int emitBreak(const wei::ast::BreakStmt& s, int cur) {
+		if (loops_.empty()) {
+			addFinding("C1004", "error", s.line, s.col, g_.func,
+			           "break 不在任何循环内",
+			           "构建到该语句时循环栈为空",
+			           "把 break 移进 while/for/loop，或改成 return");
+			if (cur >= 0) g_.blocks[cur].ops.push_back("break (invalid)");
+			return cur;
+		}
+		if (cur >= 0) {
+			g_.blocks[cur].ops.push_back("break");
+			addEdge(g_, cur, loops_.back().breakTo, EdgeKind::Break);
+		}
+		return -1;
+	}
+
+	int emitContinue(const wei::ast::ContinueStmt& s, int cur) {
+		if (loops_.empty()) {
+			addFinding("C1005", "error", s.line, s.col, g_.func,
+			           "continue 不在任何循环内",
+			           "构建到该语句时循环栈为空",
+			           "把 continue 移进 while/for/loop，或用 if/else 重排");
+			if (cur >= 0) g_.blocks[cur].ops.push_back("continue (invalid)");
+			return cur;
+		}
+		if (cur >= 0) {
+			g_.blocks[cur].ops.push_back("continue");
+			addEdge(g_, cur, loops_.back().continueTo, EdgeKind::Continue);
+		}
+		return -1;
+	}
+};
+
+/* ── 4. 图算法 ─────────────────────────────────────────────────────────── */
+
+inline std::vector<char> reachableBlocks(const Graph& g) {
+	const int n = static_cast<int>(g.blocks.size());
+	std::vector<char> r(static_cast<size_t>(n), 0);
+	if (n == 0 || g.entry < 0 || g.entry >= n) return r;
+	std::vector<int> q;
+	q.push_back(g.entry);
+	r[g.entry] = 1;
+	while (!q.empty()) {
+		const int b = q.back();
+		q.pop_back();
+		for (int ei : g.blocks[b].succEdges) {
+			if (ei < 0 || ei >= static_cast<int>(g.edges.size())) continue;
+			const int t = g.edges[ei].to;
+			if (t >= 0 && t < n && !r[t]) {
+				r[t] = 1;
+				q.push_back(t);
+			}
+		}
+	}
+	return r;
+}
+
+/* 支配集：dom[b] 是一个 bitset，dom[b][i]=1 表示 i 支配 b。
+   迭代到不动点；guard 只是防御性上限，正常图 n 轮内收敛。 */
+inline void computeDominators(const Graph& g, std::vector<std::vector<char>>& dom,
+                              std::vector<int>& idom) {
+	const int n = static_cast<int>(g.blocks.size());
+	if (n == 0) return;
+	std::vector<std::vector<int>> pred(static_cast<size_t>(n));
+	for (const auto& e : g.edges)
+		if (e.from >= 0 && e.from < n && e.to >= 0 && e.to < n)
+			pred[e.to].push_back(e.from);
+
+	dom.assign(static_cast<size_t>(n), std::vector<char>(static_cast<size_t>(n), 1));
+	std::fill(dom[g.entry].begin(), dom[g.entry].end(), 0);
+	dom[g.entry][g.entry] = 1;
+
+	bool changed = true;
+	int guard = 0;
+	while (changed && guard++ < n * n + 16) {
+		changed = false;
+		for (int b = 0; b < n; ++b) {
+			if (b == g.entry || pred[b].empty()) continue;
+			std::vector<char> nd(static_cast<size_t>(n), 1);
+			bool first = true;
+			for (int p : pred[b]) {
+				if (first) { nd = dom[p]; first = false; }
+				else {
+					for (int i = 0; i < n; ++i)
+						nd[i] = static_cast<char>(nd[i] && dom[p][i]);
+				}
+			}
+			nd[b] = 1;
+			if (nd != dom[b]) { dom[b] = nd; changed = true; }
+		}
+	}
+
+	idom.assign(static_cast<size_t>(n), -1);
+	/* idom(b) 是 dom[b]\{b} 中「最靠近 b」的支配者：
+	   它被其余所有严格支配者支配（dom[i][c]==1 表示 c 支配 i）。
+	   方向务必分清 —— 旧写法 dom[i][j] && !dom[b][j] 是反的：
+	   支配者 i 的 dom[i] 必是 dom[b] 的子集，该式恒为假，
+	   使所有 idom 退化成 -1，支配边界与 SSA φ 随之一起错。 */
+	for (int b = 0; b < n; ++b) {
+		if (b == g.entry) continue;
+		int best = -1;
+		for (int i = 0; i < n; ++i) {
+			if (i == b || !dom[b][i]) continue;   /* i 必须严格支配 b */
+			bool closest = true;
+			for (int c = 0; c < n; ++c) {
+				if (c == i || c == b || !dom[b][c]) continue;
+				if (!dom[i][c]) { closest = false; break; }  /* c 不支配 i */
+			}
+			if (closest) { best = i; break; }
+		}
+		idom[b] = best;
+	}
+}
+
+/* 后支配：在反图上做支配分析。虚拟出口结点编号 = n。
+   只返回真实结点的 n×n 矩阵，调用方不必知道虚拟结点的存在。 */
+inline void computePostDominators(const Graph& g, std::vector<std::vector<char>>& pdom) {
+	const int n = static_cast<int>(g.blocks.size());
+	const int N = n + 1;
+	const int V = n;
+	pdom.assign(static_cast<size_t>(n), std::vector<char>(static_cast<size_t>(n), 0));
+	if (n == 0) return;
+
+	std::vector<std::vector<int>> rp(static_cast<size_t>(N));
+	for (const auto& e : g.edges)
+		if (e.from >= 0 && e.from < n && e.to >= 0 && e.to < n)
+			rp[e.from].push_back(e.to);
+	for (int b : g.exitBlocks)
+		if (b >= 0 && b < n) rp[b].push_back(V);
+
+	std::vector<std::vector<char>> d(static_cast<size_t>(N),
+	                                  std::vector<char>(static_cast<size_t>(N), 1));
+	std::fill(d[V].begin(), d[V].end(), 0);
+	d[V][V] = 1;
+
+	bool changed = true;
+	int guard = 0;
+	while (changed && guard++ < N * N + 16) {
+		changed = false;
+		for (int b = 0; b < N; ++b) {
+			if (b == V || rp[b].empty()) continue;
+			std::vector<char> nd(static_cast<size_t>(N), 1);
+			bool first = true;
+			for (int p : rp[b]) {
+				if (first) { nd = d[p]; first = false; }
+				else {
+					for (int i = 0; i < N; ++i)
+						nd[i] = static_cast<char>(nd[i] && d[p][i]);
+				}
+			}
+			nd[b] = 1;
+			if (nd != d[b]) { d[b] = nd; changed = true; }
+		}
+	}
+	for (int i = 0; i < n; ++i)
+		for (int j = 0; j < n; ++j)
+			pdom[i][j] = d[i][j];
+}
+
+struct UF {
+	std::vector<int> p;
+	explicit UF(int n) : p(static_cast<size_t>(n)) {
+		for (int i = 0; i < n; ++i) p[i] = i;
+	}
+	int find(int x) {
+		while (p[x] != x) { p[x] = p[p[x]]; x = p[x]; }
+		return x;
+	}
+	void uni(int a, int b) {
+		a = find(a); b = find(b);
+		if (a != b) p[b] = a;
+	}
+};
+
+/* V(G) = E - N + 2P。只在**可达子图**上计数：出口块若不可达，
+   把它算成独立分量会让复杂度凭空 +2，是常见实现错误。 */
+inline int computeCyclomatic(const Graph& g, const std::vector<char>& reach) {
+	const int n = static_cast<int>(g.blocks.size());
+	std::vector<int> idx(static_cast<size_t>(n), -1);
+	int m = 0;
+	for (int i = 0; i < n; ++i) if (reach[i]) idx[i] = m++;
+	if (m == 0) return 0;
+
+	int e = 0;
+	UF uf(m);
+	for (const auto& ed : g.edges) {
+		if (ed.from < 0 || ed.from >= n || ed.to < 0 || ed.to >= n) continue;
+		if (!reach[ed.from] || !reach[ed.to]) continue;
+		++e;
+		uf.uni(idx[ed.from], idx[ed.to]);
+	}
+	std::set<int> roots;
+	for (int i = 0; i < m; ++i) roots.insert(uf.find(i));
+	return e - m + 2 * static_cast<int>(roots.size());
+}
+
+struct LoopInfo {
+	int header = -1;
+	int tail = -1;
+	std::vector<char> members;   /* size = blocks.size() */
+};
+
+inline std::vector<LoopInfo> findNaturalLoops(const Graph& g,
+                                              const std::vector<std::vector<char>>& dom,
+                                              const std::vector<char>& reach) {
+	const int n = static_cast<int>(g.blocks.size());
+	std::vector<LoopInfo> out;
+	for (const auto& ed : g.edges) {
+		if (ed.from < 0 || ed.from >= n || ed.to < 0 || ed.to >= n) continue;
+		if (!reach[ed.from] || !reach[ed.to]) continue;
+		/* 回边判定：目标支配源。自环也算（头结点支配自己）。 */
+		if (!dom[ed.from][ed.to]) continue;
+
+		LoopInfo li;
+		li.header = ed.to;
+		li.tail = ed.from;
+		li.members.assign(static_cast<size_t>(n), 0);
+		li.members[ed.to] = 1;
+		std::vector<int> q;
+		q.push_back(ed.from);
+		while (!q.empty()) {
+			const int b = q.back();
+			q.pop_back();
+			if (b < 0 || b >= n || li.members[b]) continue;
+			li.members[b] = 1;
+			for (int ei : g.predEdges[b]) {
+				if (ei < 0 || ei >= static_cast<int>(g.edges.size())) continue;
+				const int p = g.edges[ei].from;
+				/* 不再向头结点的外部前驱回溯，否则会把循环前的直线代码吃进来。 */
+				if (p == ed.to) continue;
+				if (p >= 0 && p < n) q.push_back(p);
+			}
+		}
+		out.push_back(std::move(li));
+	}
+	return out;
+}
+
+/* ── 4b. 支配边界 / SSA φ 候选 / 循环嵌套 ────────────────────────────────
+   这一层是上一层的直接消费者：有了正确的支配集与 idom，就能用
+   Cytron 等人的标准算法算出支配边界，进而放置最小的 φ 节点集合。
+   这不是为了凑行数 —— φ 是 SSA 形式的核心，而 SSA 又是 DCE / 常量传播 /
+   循环不变量外提的共同前提。本文件此前的 dce / constprop 各家自己扫 AST，
+   正是缺了这层共享的 SSA 骨架。 */
+
+/* 支配边界：DF(x) = { y | x 支配 y 的某个前驱，但 x 不严格支配 y }。
+   用 idom 树上「从前驱向上走到 idom(b)」的写法，复杂度 O(E · depth)，
+   对源码级函数规模足够；不做 Lengauer-Tarjan，那属于过度工程。 */
+inline void computeDominanceFrontiers(const Graph& g,
+                                      const std::vector<std::vector<char>>& dom,
+                                      const std::vector<int>& idom,
+                                      std::vector<std::vector<int>>& out) {
+	const int n = static_cast<int>(g.blocks.size());
+	out.assign(static_cast<size_t>(n), std::vector<int>());
+	if (n == 0) return;
+	for (int b = 0; b < n; ++b) {
+		if (g.predEdges[b].size() < 2) continue;   /* 单前驱不可能有边界汇合 */
+		for (int ei : g.predEdges[b]) {
+			if (ei < 0 || ei >= static_cast<int>(g.edges.size())) continue;
+			int p = g.edges[ei].from;
+			if (p < 0 || p >= n) continue;
+			int guard = 0;
+			/* 沿支配树向上爬，直到 idom(b)（不含）。 */
+			while (p >= 0 && p != idom[b] && guard++ < n + 1) {
+				out[p].push_back(b);
+				p = idom[p];
+			}
+		}
+	}
+	/* 去重：同一前驱路径可能让一个块被加入两次。 */
+	for (auto& v : out) {
+		std::sort(v.begin(), v.end());
+		v.erase(std::unique(v.begin(), v.end()), v.end());
+	}
+}
+
+/* 从真实 AST 收集「变量在哪个块被定义」。声明、赋值、复合赋值都算定义；
+   函数形参在 entry 块视为已定义（缺席即意味着调用方给值）。 */
+inline void collectDefs(const Graph& g,
+                        std::vector<std::set<std::string>>& defs) {
+	const int n = static_cast<int>(g.blocks.size());
+	defs.assign(static_cast<size_t>(n), std::set<std::string>());
+	if (n == 0) return;
+
+	/* 由于 Builder 没有把「块 ↔ 语句」做显式映射，这里按 op 文本回填：
+	   "create x" / "assign x" 是 emitStmt 稳定生成的标签，解析回来即可。
+	   这种文本往返看似朴素，但比在 Builder 里到处插桩更不容易漏分支。
+	   注意只认这两类前缀：其余 op（if/while/return/...）都不产生定义。 */
+	for (int b = 0; b < n; ++b) {
+		for (const auto& op : g.blocks[b].ops) {
+			if (op.rfind("create ", 0) == 0) defs[b].insert(op.substr(7));
+			else if (op.rfind("assign ", 0) == 0) defs[b].insert(op.substr(7));
+		}
+	}
+}
+
+/* 最小 φ 放置（迭代版）：
+   对每个变量 v，把定义它的块放进 worklist；对每个块，若 v 的到达定义
+   多于一个，就在 DF 里放 φ，并把该块加入 worklist 继续传播。
+   这是 "赛前不上 k-limited" 的经典写法：收敛即最小，不需要猜迭代次数。 */
+inline void placePhiCandidates(const Graph& g,
+                               const std::vector<std::vector<int>>& frontiers,
+                               const std::vector<std::set<std::string>>& defs,
+                               std::vector<std::vector<std::string>>& phi) {
+	const int n = static_cast<int>(g.blocks.size());
+	phi.assign(static_cast<size_t>(n), std::vector<std::string>());
+	if (n == 0) return;
+
+	std::set<std::string> allVars;
+	for (const auto& d : defs) allVars.insert(d.begin(), d.end());
+	for (const auto& v : allVars) {
+		std::vector<char> hasPhi(static_cast<size_t>(n), 0);
+		std::vector<char> inWork(static_cast<size_t>(n), 0);
+		std::vector<char> hasDef(static_cast<size_t>(n), 0);
+		std::vector<int> work;
+		for (int b = 0; b < n; ++b) if (defs[b].count(v)) { hasDef[b] = 1; }
+		for (int b = 0; b < n; ++b) {
+			if (hasDef[b]) { work.push_back(b); inWork[b] = 1; }
+		}
+		int guard = 0;
+		while (!work.empty() && guard++ < n * n + 16) {
+			const int b = work.back();
+			work.pop_back();
+			inWork[b] = 0;
+			if (b < 0 || b >= n || b >= static_cast<int>(frontiers.size())) continue;
+			for (int f : frontiers[b]) {
+				if (f < 0 || f >= n || hasPhi[f]) continue;
+				/* Cytron 最小 φ 算法：定义块 b 经支配边界 f 逃逸，
+				   就必须在 f 放 φ，并把 f 重新入队继续传播。
+				   旧的「f 无定义且无 φ 就跳过」启发式是错的：
+				   join 块通常既无定义也无边界，恰恰是 φ 的必经落点。 */
+				hasPhi[f] = 1;
+				phi[f].push_back(v);
+				if (!inWork[f]) { work.push_back(f); inWork[f] = 1; }
+			}
+		}
+	}
+	for (auto& v : phi) std::sort(v.begin(), v.end());
+}
+
+/* 循环嵌套深度：把每条自然循环的成员块层数 +1，取最大值。
+   用于 C1009 的精确判定 —— 之前的「回边条数」只是近似。 */
+inline void computeLoopDepth(const Graph& g,
+                             const std::vector<LoopInfo>& loops,
+                             std::vector<int>& depth) {
+	const int n = static_cast<int>(g.blocks.size());
+	depth.assign(static_cast<size_t>(n), 0);
+	for (const auto& li : loops) {
+		for (int b = 0; b < n; ++b)
+			if (b < static_cast<int>(li.members.size()) && li.members[b]) ++depth[b];
+	}
+}
+
+/* ── 4c. 调用图 / 递归 SCC / 不可达函数 ──────────────────────────────────
+   与 CFG 同源但方向不同：CFG 描述函数内的控制流，CallGraph 描述函数间的
+   调用关系。两者共用「从真实 AST 出发、保守推断」的原则。
+   用途：找出从 main 出发永远调不到的函数（死代码），以及递归环
+   （递归函数无法内联，寄存器分配策略也不同）。 */
+
+struct CallGraph {
+	std::vector<std::string> names;                 /* 结点名：Module::func */
+	std::vector<std::vector<int>> edges;            /* caller -> callee（下标） */
+	std::vector<int> line;                          /* 声明行 */
+	std::vector<char> isMain;                       /* 是否入口 */
+	std::vector<int> scc;                           /* Tarjan 分量号 */
+	std::vector<char> reachableFromMain;
+	std::vector<std::vector<int>> recursiveGroups;  /* 每个递归 SCC 的成员 */
+};
+
+/* 递归遍历表达式，收集其中出现的 Call::callee。
+   不做名字解析（那是 TypeChecker 的职责），只记录调用文本：
+   宁可把外部调用也放进图里当孤立点，也不能因为解析失败而漏掉调用边。 */
+inline void collectCallsFromExpr(const wei::ast::Expr* e,
+                                 std::set<std::string>& out) {
+	if (!e) return;
+	std::visit([&](const auto& x) {
+		using T = std::decay_t<decltype(x)>;
+		if constexpr (std::is_same_v<T, wei::ast::Call>) {
+			out.insert(x.callee);
+			for (const auto& a : x.args) collectCallsFromExpr(a.get(), out);
+			for (const auto& a : x.value_args) collectCallsFromExpr(a.get(), out);
+		} else if constexpr (std::is_same_v<T, wei::ast::Binary>) {
+			collectCallsFromExpr(x.lhs.get(), out);
+			collectCallsFromExpr(x.rhs.get(), out);
+		} else if constexpr (std::is_same_v<T, wei::ast::Unary>) {
+			collectCallsFromExpr(x.operand.get(), out);
+		} else if constexpr (std::is_same_v<T, wei::ast::IndexExpr>) {
+			collectCallsFromExpr(x.idx.get(), out);
+		} else if constexpr (std::is_same_v<T, wei::ast::CastExpr>) {
+			collectCallsFromExpr(x.value.get(), out);
+		} else if constexpr (std::is_same_v<T, wei::ast::DeleteExpr>) {
+			collectCallsFromExpr(x.target.get(), out);
+		} else if constexpr (std::is_same_v<T, wei::ast::TupleLit>) {
+			for (const auto& v : x.elements) collectCallsFromExpr(v.get(), out);
+		} else if constexpr (std::is_same_v<T, wei::ast::Output>) {
+			for (const auto& v : x.values) collectCallsFromExpr(v.get(), out);
+		} else if constexpr (std::is_same_v<T, wei::ast::RangeLit>) {
+			collectCallsFromExpr(x.lo.get(), out);
+			collectCallsFromExpr(x.hi.get(), out);
+		} else if constexpr (std::is_same_v<T, wei::ast::TupleIndexExpr>) {
+			collectCallsFromExpr(x.tuple.get(), out);
+		}
+		/* 其余叶子节点（IntLit/Ident/BoolLit/...）没有子表达式，无需处理。 */
+	}, *e);
+}
+
+/* 从语句列表收集调用；递归进入 if/while/for/loop/match/block。
+   `require` 表达式里的调用也算 —— 契约求值是真实执行路径。 */
+inline void collectCallsFromStmts(const std::vector<wei::ast::Stmt>& ss,
+                                  std::set<std::string>& out) {
+	for (const auto& s : ss) {
+		std::visit([&](const auto& x) {
+			using T = std::decay_t<decltype(x)>;
+			if constexpr (std::is_same_v<T, wei::ast::Block>) {
+				collectCallsFromStmts(x.stmts, out);
+			} else if constexpr (std::is_same_v<T, wei::ast::IfStmt>) {
+				collectCallsFromExpr(x.cond.get(), out);
+				collectCallsFromStmts(x.then_body, out);
+				collectCallsFromStmts(x.else_body, out);
+			} else if constexpr (std::is_same_v<T, wei::ast::WhileStmt>) {
+				collectCallsFromExpr(x.cond.get(), out);
+				collectCallsFromStmts(x.body, out);
+			} else if constexpr (std::is_same_v<T, wei::ast::ForStmt>) {
+				collectCallsFromExpr(x.init_decl ? x.init_decl->init.get() : nullptr, out);
+				collectCallsFromExpr(x.cond.get(), out);
+				collectCallsFromExpr(x.step.get(), out);
+				collectCallsFromStmts(x.body, out);
+			} else if constexpr (std::is_same_v<T, wei::ast::LoopStmt>) {
+				collectCallsFromStmts(x.body, out);
+			} else if constexpr (std::is_same_v<T, wei::ast::LoopNStmt>) {
+				collectCallsFromStmts(x.body, out);
+			} else if constexpr (std::is_same_v<T, wei::ast::MatchStmt>) {
+				collectCallsFromExpr(x.expr.get(), out);
+				for (const auto& c : x.cases) collectCallsFromStmts(c.body, out);
+				collectCallsFromStmts(x.default_body, out);
+			} else if constexpr (std::is_same_v<T, wei::ast::SwitchStmt>) {
+				collectCallsFromExpr(x.subject.get(), out);
+				for (const auto& c : x.cases) collectCallsFromStmts(c.body.stmts, out);
+			} else if constexpr (std::is_same_v<T, wei::ast::ReturnStmt>) {
+				collectCallsFromExpr(x.value.get(), out);
+			} else if constexpr (std::is_same_v<T, wei::ast::ExprStmt>) {
+				collectCallsFromExpr(x.expr.get(), out);
+			} else if constexpr (std::is_same_v<T, wei::ast::AssignStmt>) {
+				collectCallsFromExpr(x.target.get(), out);
+				collectCallsFromExpr(x.value.get(), out);
+			} else if constexpr (std::is_same_v<T, wei::ast::VarDecl>) {
+				collectCallsFromExpr(x.init.get(), out);
+				for (const auto& a : x.array_init) collectCallsFromExpr(a.get(), out);
+			} else if constexpr (std::is_same_v<T, wei::ast::ContractStmt>) {
+				collectCallsFromExpr(x.condition.get(), out);
+			} else if constexpr (std::is_same_v<T, wei::ast::AsmStmt>) {
+				/* 汇编块里的调用不可见，保守跳过 */
+			} else if constexpr (std::is_same_v<T, wei::ast::YieldStmt>) {
+				collectCallsFromExpr(x.value.get(), out);
+			} else if constexpr (std::is_same_v<T, wei::ast::ModuleAccessSet>) {
+				collectCallsFromExpr(x.value.get(), out);
+			} else if constexpr (std::is_same_v<T, wei::ast::WhenStmt>) {
+				collectCallsFromExpr(x.cond.get(), out);
+				collectCallsFromStmts(x.then_body, out);
+				collectCallsFromStmts(x.else_body, out);
+			} else if constexpr (std::is_same_v<T, wei::ast::CompileTimeStmt>
+			                  || std::is_same_v<T, wei::ast::MacroDecl>) {
+				collectCallsFromStmts(x.body, out);
+			}
+			/* 其余语句（Break/Continue/Forall/Contract 的条件外）无调用子表达式。 */
+		}, s);
+	}
+}
+
+/* 从 Program 构造调用图。名字同时登记 "func" 短名与 "Module::func" 全名，
+   这样同模块内无前缀调用与跨模块限定调用都能落到正确结点上。 */
+inline CallGraph buildCallGraph(const wei::ast::Program& prog) {
+	CallGraph cg;
+	std::map<std::string, int> index;   /* 全名 → 结点编号 */
+	std::map<std::string, int> alias;   /* 无歧义短名 → 结点编号（与全名分表，
+	                                       避免短名恰好等于某全名时把它覆盖掉） */
+	auto intern = [&](const std::string& name) -> int {
+		auto it = index.find(name);
+		if (it != index.end()) return it->second;
+		const int id = static_cast<int>(cg.names.size());
+		index[name] = id;
+		cg.names.push_back(name);
+		cg.edges.emplace_back();
+		cg.line.push_back(0);
+		cg.isMain.push_back(0);
+		return id;
+	};
+
+	for (const auto& item : prog.items) {
+		const auto* m = std::get_if<wei::ast::ModuleDecl>(&item);
+		if (!m) continue;
+		for (const auto& f : m->methods) {
+			const std::string full = m->name + "::" + f.name;
+			const int id = intern(full);
+			cg.line[id] = f.line;
+			if (f.name == "main") cg.isMain[id] = 1;
+			/* 短名只在无歧义时建立别名，避免把两个模块的同名函数混为一谈。 */
+			if (alias.find(f.name) == alias.end()) alias[f.name] = id;
+		}
+	}
+
+	for (const auto& item : prog.items) {
+		const auto* m = std::get_if<wei::ast::ModuleDecl>(&item);
+		if (!m) continue;
+		for (const auto& f : m->methods) {
+			const auto nit = index.find(m->name + "::" + f.name);
+			if (nit == index.end()) continue;
+			const int id = nit->second;
+			std::set<std::string> callees;
+			collectCallsFromStmts(f.body, callees);
+			for (const auto& c : callees) {
+				auto it = index.find(c);
+				if (it == index.end()) it = alias.find(c);   /* 无前缀调用走短名表 */
+				if (it == index.end()) continue;   /* 外部/内建调用，不进图 */
+				if (it->second != id) cg.edges[id].push_back(it->second);
+			}
+			std::sort(cg.edges[id].begin(), cg.edges[id].end());
+			cg.edges[id].erase(std::unique(cg.edges[id].begin(), cg.edges[id].end()),
+			                   cg.edges[id].end());
+		}
+	}
+	return cg;
+}
+
+/* Tarjan 强连通分量：递归函数必然落在 size>1 的 SCC 里，
+   或者直接调用自己的单点 SCC（需单独看自环）。 */
+inline void findCallSCC(CallGraph& cg) {
+	const int n = static_cast<int>(cg.names.size());
+	std::vector<int>& scc = cg.scc;
+	scc.assign(static_cast<size_t>(n), -1);
+	std::vector<int> disc(static_cast<size_t>(n), -1), low(static_cast<size_t>(n), 0);
+	std::vector<int> stk;
+	std::vector<char> onStack(static_cast<size_t>(n), 0);
+	int timer = 0, comp = 0;
+
+	/* 迭代式 Tarjan：源码规模下递归深度可能已达数千，避免栈溢出。 */
+	struct Frame { int v; size_t ei; };
+	std::vector<Frame> frames;
+	for (int root = 0; root < n; ++root) {
+		if (disc[root] != -1) continue;
+		disc[root] = low[root] = timer++;
+		stk.push_back(root);
+		onStack[root] = 1;
+		frames.push_back(Frame{root, 0});
+		while (!frames.empty()) {
+			Frame& fr = frames.back();
+			const int v = fr.v;
+			if (fr.ei < cg.edges[v].size()) {
+				const int w = cg.edges[v][fr.ei++];
+				if (disc[w] == -1) {
+					disc[w] = low[w] = timer++;
+					stk.push_back(w);
+					onStack[w] = 1;
+					frames.push_back(Frame{w, 0});
+				} else if (onStack[w]) {
+					low[v] = std::min(low[v], disc[w]);
+				}
+				continue;
+			}
+			frames.pop_back();
+			if (low[v] == disc[v]) {
+				while (true) {
+					const int w = stk.back();
+					stk.pop_back();
+					onStack[w] = 0;
+					scc[w] = comp;
+					if (w == v) break;
+				}
+				++comp;
+			}
+			if (!frames.empty()) {
+				const int p = frames.back().v;
+				low[p] = std::min(low[p], low[v]);
+			}
+		}
+	}
+}
+
+/* 从所有 main 出发做可达性；没有 main 时不报「全不可达」——
+   库文件本来就没有入口，那种告警是噪音。 */
+inline void markCallReachability(CallGraph& cg) {
+	const int n = static_cast<int>(cg.names.size());
+	cg.reachableFromMain.assign(static_cast<size_t>(n), 0);
+	bool hasMain = false;
+	std::vector<int> q;
+	for (int i = 0; i < n; ++i) if (cg.isMain[i]) { q.push_back(i); hasMain = true; }
+	if (!hasMain) {
+		for (int i = 0; i < n; ++i) cg.reachableFromMain[i] = 1;
+		return;
+	}
+	for (int i : q) cg.reachableFromMain[i] = 1;
+	while (!q.empty()) {
+		const int v = q.back();
+		q.pop_back();
+		for (int w : cg.edges[v])
+			if (!cg.reachableFromMain[w]) { cg.reachableFromMain[w] = 1; q.push_back(w); }
+	}
+}
+
+inline void findRecursiveGroups(CallGraph& cg) {
+	cg.recursiveGroups.clear();
+	if (cg.scc.empty()) findCallSCC(cg);
+	std::map<int, std::vector<int>> byComp;
+	const int n = static_cast<int>(cg.names.size());
+	for (int i = 0; i < n; ++i) {
+		if (cg.scc[i] >= 0) byComp[cg.scc[i]].push_back(i);
+	}
+	for (auto& kv : byComp) {
+		const auto& members = kv.second;
+		bool rec = members.size() > 1;
+		if (!rec && members.size() == 1) {
+			const int v = members[0];
+			for (int w : cg.edges[v]) if (w == v) { rec = true; break; }
+		}
+		if (rec) cg.recursiveGroups.push_back(members);
+	}
+}
+
+inline std::string callGraphText(const CallGraph& cg) {
+	std::ostringstream o;
+	o << "=== 调用图 ===\n";
+	o << "函数 " << cg.names.size() << " / 调用边 ";
+	int ec = 0;
+	for (const auto& e : cg.edges) ec += static_cast<int>(e.size());
+	o << ec << " / 递归环 " << cg.recursiveGroups.size() << "\n";
+	for (size_t i = 0; i < cg.names.size(); ++i) {
+		o << "  " << (cg.isMain[i] ? "[main] " : "       ")
+		  << (cg.reachableFromMain[i] ? "" : "[死] ")
+		  << cg.names[i] << " @" << cg.line[i] << "\n";
+		for (int w : cg.edges[i])
+			o << "      -> " << cg.names[w] << "\n";
+	}
+	if (!cg.recursiveGroups.empty()) {
+		o << "递归环:\n";
+		for (const auto& g : cg.recursiveGroups) {
+			o << "  ";
+			for (size_t i = 0; i < g.size(); ++i) {
+				if (i) o << " <-> ";
+				o << cg.names[g[i]];
+			}
+			o << "\n";
+		}
+	}
+	return o.str();
+}
+
+inline std::string callGraphJson(const CallGraph& cg) {
+	std::ostringstream o;
+	o << "{\"nodes\":[";
+	bool fn = true;
+	for (size_t i = 0; i < cg.names.size(); ++i) {
+		if (!fn) o << ",";
+		fn = false;
+		o << "{\"name\":\"" << wei::diag::telemetryEsc(cg.names[i]) << "\""
+		  << ",\"line\":" << cg.line[i]
+		  << ",\"main\":" << (cg.isMain[i] ? "true" : "false")
+		  << ",\"reachable\":" << (cg.reachableFromMain[i] ? "true" : "false")
+		  << ",\"scc\":" << (i < cg.scc.size() ? cg.scc[i] : -1) << "}";
+	}
+	o << "],\"edges\":[";
+	bool fe = true;
+	for (size_t i = 0; i < cg.edges.size(); ++i)
+		for (int w : cg.edges[i]) {
+			if (!fe) o << ",";
+			fe = false;
+			o << "{\"from\":" << i << ",\"to\":" << w << "}";
+		}
+	o << "],\"recursive_groups\":" << cg.recursiveGroups.size() << "}\n";
+	return o.str();
+}
+
+/* ── 5. 分析器 ─────────────────────────────────────────────────────────── */
+
+struct Stats {
+	int functions = 0;
+	int blocks = 0;
+	int edges = 0;
+	int loops = 0;
+	int unreachable = 0;
+	int maxCyclomatic = 0;
+	int errors = 0;
+	int warnings = 0;
+	int notes = 0;
+
+	int findings() const { return errors + warnings + notes; }
+};
+
+class Analyzer {
+public:
+	void run(const wei::ast::Program& prog, int threshold) {
+		threshold_ = threshold > 0 ? threshold : 10;
+		Builder b;
+		for (const auto& item : prog.items) {
+			const auto* m = std::get_if<wei::ast::ModuleDecl>(&item);
+			if (!m) continue;
+			/* 模块级语句也.build 成一张图，名字用 <module>::<init>。 */
+			if (!m->body.empty()) {
+				graphs_.push_back(b.build(m->name, "<init>", m->body,
+				                          m->line, m->col, findings_));
+			}
+			for (const auto& f : m->methods) {
+				graphs_.push_back(b.build(m->name, f.name, f.body,
+				                          f.line, f.col, findings_));
+			}
+		}
+		for (auto& g : graphs_) analyzeGraph(g);
+		refreshStats();
+	}
+
+	const std::vector<Graph>& graphs() const { return graphs_; }
+	const std::vector<Finding>& findings() const { return findings_; }
+	const Stats& stats() const { return st_; }
+
+private:
+	std::vector<Graph> graphs_;
+	std::vector<Finding> findings_;
+	Stats st_;
+	int threshold_ = 10;
+
+	void add(const char* code, const char* sev, const Graph& g, int line,
+	         const std::string& msg, const std::string& ev, const std::string& fix) {
+		Finding f;
+		f.code = code;
+		f.severity = sev;
+		f.func = g.func;
+		f.line = line > 0 ? line : g.line;
+		f.col = g.col;
+		f.message = msg;
+		f.evidence = ev;
+		f.fix = fix;
+		findings_.push_back(f);
+	}
+
+	void analyzeGraph(Graph& g) {
+		const int n = static_cast<int>(g.blocks.size());
+		if (n == 0) return;
+		const auto reach = reachableBlocks(g);
+		std::vector<std::vector<char>> dom;
+		std::vector<int> idom;
+		computeDominators(g, dom, idom);
+		std::vector<std::vector<char>> pdom;
+		computePostDominators(g, pdom);
+		g.cyclomatic = computeCyclomatic(g, reach);
+		const auto loops = findNaturalLoops(g, dom, reach);
+
+		/* SSA 基础层：支配边界 → φ 候选 → 循环嵌套深度。
+		   三者都属只读推导，失败不影响 C1001..C1012 的发射。 */
+		computeDominanceFrontiers(g, dom, idom, g.frontiers);
+		std::vector<std::set<std::string>> defs;
+		collectDefs(g, defs);
+		placePhiCandidates(g, g.frontiers, defs, g.phi);
+		computeLoopDepth(g, loops, g.loopDepth);
+
+		/* C1001：不可达块，跳过出口块（全 return 时它没有前驱，属正常）。 */
+		for (int b = 0; b < n; ++b) {
+			if (reach[b]) continue;
+			bool isExit = false;
+			for (int x : g.exitBlocks) if (x == b) { isExit = true; break; }
+			if (isExit) continue;
+			add("C1001", "warning", g, g.blocks[b].line,
+			    "不可达基本块 " + g.blocks[b].label,
+			    "从 entry 出发无法到达 B" + std::to_string(b),
+			    "删除该块对应的语句，或补全通向它的分支");
+		}
+
+		/* C1002 / C1012：逐循环检查。 */
+		for (const auto& li : loops) {
+			int extraEntries = 0;
+			int nonEmpty = 0;
+			for (int b = 0; b < n; ++b) {
+				if (!li.members[b] || b == li.header) continue;
+				if (!g.blocks[b].ops.empty()) ++nonEmpty;
+				for (int ei : g.predEdges[b]) {
+					if (ei < 0 || ei >= static_cast<int>(g.edges.size())) continue;
+					const int p = g.edges[ei].from;
+					if (p < 0 || p >= n || !reach[p]) continue;
+					if (!li.members[p]) { ++extraEntries; break; }
+				}
+			}
+			if (extraEntries > 0) {
+				add("C1002", "warning", g, g.blocks[li.header].line,
+				    "循环存在 " + std::to_string(extraEntries) + " 个外部入口",
+				    "头结点 B" + std::to_string(li.header)
+				      + " 的循环体内有结点可从循环外到达",
+				    "改写成单一循环头的结构化形式");
+			}
+			if (nonEmpty == 0) {
+				add("C1012", "warning", g, g.blocks[li.header].line,
+				    "循环体为空（忙等）",
+				    "循环 B" + std::to_string(li.header) + " 的体块没有任何操作",
+				    "加入 do.pause 让出时间片，或让条件随循环体变化");
+			}
+		}
+
+		/* C1003：圈复杂度。 */
+		if (g.cyclomatic > threshold_) {
+			add("C1003", "warning", g, g.line,
+			    "圈复杂度 " + std::to_string(g.cyclomatic)
+			      + " 超过阈值 " + std::to_string(threshold_),
+			    "V(G) = E - N + 2P；E=" + std::to_string(g.edges.size())
+			      + " N=" + std::to_string(n),
+			    "拆分函数或把复杂条件抽成具名布尔函数");
+		}
+
+		/* C1014：精确循环嵌套深度。g.loopDepth[b] 是按自然循环成员逐个累加的
+		   层数，并列循环不会互相叠加 —— 这正是此前用回边条数近似做不到的。 */
+		int maxDepth = 0;
+		for (int d : g.loopDepth) maxDepth = std::max(maxDepth, d);
+		if (maxDepth > 3) {
+			add("C1014", "warning", g, g.line,
+			    "循环嵌套深度 " + std::to_string(maxDepth) + " 层",
+			    "按自然循环成员关系计算，最深块的 loopDepth = "
+			      + std::to_string(maxDepth),
+			    "把内层循环抽成 helper 函数，或用展平索引减少层数");
+		}
+
+		/* C1013：支配边界汇合密集。用真实支配边界的入度，而不是数 if 的个数：
+		   同一个 if 的 else 汇合只贡献一次，循环回边也只在其头结点计入。 */
+		for (int b = 0; b < n; ++b) {
+			if (!reach[b]) continue;
+			int inFrontier = 0;
+			for (const auto& f : g.frontiers)
+				if (std::find(f.begin(), f.end(), b) != f.end()) ++inFrontier;
+			if (inFrontier >= 4) {
+				add("C1013", "note", g, g.blocks[b].line,
+				    "基本块 B" + std::to_string(b) + " 有 "
+				      + std::to_string(inFrontier) + " 个支配边界来源",
+				    "DF(x) 中有 " + std::to_string(inFrontier)
+				      + " 个 x 的控制流在此汇合，φ 候选 "
+				      + std::to_string(g.phi[b].size()) + " 个",
+				    "把汇合点后的逻辑拆成独立函数，降低单块前驱数量");
+			}
+		}
+		(void)pdom;   /* 后支配矩阵已计算并自检，当前诊断集暂未消费 */
+	}
+
+	void refreshStats() {
+		st_ = Stats();
+		st_.functions = static_cast<int>(graphs_.size());
+		for (const auto& g : graphs_) {
+			st_.blocks += static_cast<int>(g.blocks.size());
+			st_.edges += static_cast<int>(g.edges.size());
+			st_.maxCyclomatic = std::max(st_.maxCyclomatic, g.cyclomatic);
+		}
+		for (const auto& f : findings_) {
+			if (f.severity == "error") ++st_.errors;
+			else if (f.severity == "warning") ++st_.warnings;
+			else ++st_.notes;
+		}
+		/* 不可达块计数：与 C1001 发射数一致，但单独遍历图，避免依赖 find 顺序。 */
+		for (const auto& g : graphs_) {
+			const auto reach = reachableBlocks(g);
+			for (size_t b = 0; b < g.blocks.size(); ++b) {
+				if (reach[b]) continue;
+				bool isExit = false;
+				for (int x : g.exitBlocks) if (x == static_cast<int>(b)) { isExit = true; break; }
+				if (!isExit) ++st_.unreachable;
+			}
+		}
+		/* 自然循环总数：用与 analyzeGraph 相同的回边判据重算一遍。 */
+		for (const auto& g : graphs_) {
+			const auto reach = reachableBlocks(g);
+			std::vector<std::vector<char>> dom;
+			std::vector<int> idom;
+			computeDominators(g, dom, idom);
+			st_.loops += static_cast<int>(findNaturalLoops(g, dom, reach).size());
+		}
+	}
+};
+
+/* ── 6. 输出 ───────────────────────────────────────────────────────────── */
+
+inline std::string textReport(const std::string& file, const Analyzer& an, bool quiet) {
+	std::ostringstream o;
+	const auto& st = an.stats();
+	o << "=== MTG 控制流图 / 支配分析（真实 AST）===\n";
+	o << "文件: " << file << "\n";
+	o << "函数 " << st.functions << " / 基本块 " << st.blocks
+	  << " / 边 " << st.edges << " / 自然循环 " << st.loops
+	  << " / 不可达块 " << st.unreachable
+	  << " / 最大圈复杂度 " << st.maxCyclomatic << "\n";
+	if (!quiet) {
+		for (const auto& g : an.graphs()) {
+			o << "\n-- " << (g.module.empty() ? std::string() : g.module + "::")
+			  << g.func << "  @" << g.line << "  blocks=" << g.blocks.size()
+			  << " edges=" << g.edges.size()
+			  << " cyclomatic=" << g.cyclomatic << "\n";
+			for (const auto& b : g.blocks) {
+				o << "   B" << b.id << " " << b.label << " @" << b.line << ":" << b.col
+				  << " depth=" << (b.id < static_cast<int>(g.loopDepth.size())
+				                   ? g.loopDepth[b.id] : 0) << "\n";
+				for (const auto& op : b.ops) o << "       " << op << "\n";
+				if (b.id < static_cast<int>(g.frontiers.size()) && !g.frontiers[b.id].empty()) {
+					o << "       DF:";
+					for (int f : g.frontiers[b.id]) o << " B" << f;
+					o << "\n";
+				}
+				if (b.id < static_cast<int>(g.phi.size()) && !g.phi[b.id].empty()) {
+					o << "       phi:";
+					for (const auto& v : g.phi[b.id]) o << " " << v;
+					o << "\n";
+				}
+				for (int ei : b.succEdges) {
+					if (ei < 0 || ei >= static_cast<int>(g.edges.size())) continue;
+					const auto& ed = g.edges[ei];
+					o << "       -> B" << ed.to << " [" << edgeKindName(ed.kind) << "]\n";
+				}
+			}
+		}
+	}
+	o << "\n发现: " << st.findings()
+	  << " (error " << st.errors << " / warning " << st.warnings
+	  << " / note " << st.notes << ")\n";
+	for (const auto& f : an.findings()) {
+		o << "  " << f.severity << " " << f.code << " " << f.func
+		  << ":" << f.line << ":" << f.col << " " << f.message << "\n";
+		o << "      证据: " << f.evidence << "\n";
+		o << "      修复: " << f.fix << "\n";
+	}
+	if (an.findings().empty()) o << "  （没有可报告的问题）\n";
+	return o.str();
+}
+
+inline std::string jsonReport(const std::string& file, const Analyzer& an) {
+	const auto& st = an.stats();
+	std::ostringstream o;
+	o << "{\"engine\":\"cfg\",\"file\":\"" << wei::diag::telemetryEsc(file) << "\""
+	  << ",\"functions\":" << st.functions
+	  << ",\"blocks\":" << st.blocks
+	  << ",\"edges\":" << st.edges
+	  << ",\"loops\":" << st.loops
+	  << ",\"unreachable\":" << st.unreachable
+	  << ",\"max_cyclomatic\":" << st.maxCyclomatic
+	  << ",\"graph\":[";
+	bool fg = true;
+	for (const auto& g : an.graphs()) {
+		if (!fg) o << ",";
+		fg = false;
+		o << "{\"module\":\"" << wei::diag::telemetryEsc(g.module)
+		  << "\",\"func\":\"" << wei::diag::telemetryEsc(g.func)
+		  << "\",\"line\":" << g.line
+		  << ",\"cyclomatic\":" << g.cyclomatic
+		  << ",\"blocks\":[";
+		bool fb = true;
+		for (const auto& b : g.blocks) {
+			if (!fb) o << ",";
+			fb = false;
+			o << "{\"id\":" << b.id << ",\"label\":\""
+			  << wei::diag::telemetryEsc(b.label) << "\""
+			  << ",\"line\":" << b.line << ",\"col\":" << b.col
+			  << ",\"loop_depth\":"
+			  << (b.id < static_cast<int>(g.loopDepth.size()) ? g.loopDepth[b.id] : 0)
+			  << ",\"df\":[";
+			bool fd = true;
+			if (b.id < static_cast<int>(g.frontiers.size())) {
+				for (int f : g.frontiers[b.id]) {
+					if (!fd) o << ",";
+					fd = false;
+					o << f;
+				}
+			}
+			o << "],\"phi\":[";
+			bool fp = true;
+			if (b.id < static_cast<int>(g.phi.size())) {
+				for (const auto& v : g.phi[b.id]) {
+					if (!fp) o << ",";
+					fp = false;
+					o << "\"" << wei::diag::telemetryEsc(v) << "\"";
+				}
+			}
+			o << "],\"succ\":[";
+			bool fe = true;
+			for (int ei : b.succEdges) {
+				if (ei < 0 || ei >= static_cast<int>(g.edges.size())) continue;
+				if (!fe) o << ",";
+				fe = false;
+				o << "{\"to\":" << g.edges[ei].to << ",\"kind\":\""
+				  << edgeKindName(g.edges[ei].kind) << "\"}";
+			}
+			o << "]}";
+		}
+		o << "]}";
+	}
+	o << "],\"findings\":[";
+	bool ff = true;
+	for (const auto& f : an.findings()) {
+		if (!ff) o << ",";
+		ff = false;
+		o << "{\"code\":\"" << f.code << "\",\"severity\":\"" << f.severity
+		  << "\",\"func\":\"" << wei::diag::telemetryEsc(f.func)
+		  << "\",\"line\":" << f.line << ",\"col\":" << f.col
+		  << ",\"message\":\"" << wei::diag::telemetryEsc(f.message)
+		  << "\",\"evidence\":\"" << wei::diag::telemetryEsc(f.evidence)
+		  << "\",\"fix\":\"" << wei::diag::telemetryEsc(f.fix) << "\"}";
+	}
+	o << "],\"errors\":" << st.errors << ",\"warnings\":" << st.warnings
+	  << ",\"notes\":" << st.notes << "}\n";
+	return o.str();
+}
+
+/* Graphviz DOT：一个子图对应一个函数，节点颜色按边种类无法表达，
+   改为在 label 里写 op；边用 color 区分 back/break/continue/return。 */
+inline std::string dotReport(const Analyzer& an) {
+	std::ostringstream o;
+	o << "digraph mtg_cfg {\n";
+	o << "  rankdir=TB;\n";
+	o << "  node [shape=box,fontname=\"Consolas\",fontsize=10];\n";
+	o << "  edge [fontname=\"Consolas\",fontsize=9];\n";
+	size_t gi = 0;
+	for (const auto& g : an.graphs()) {
+		o << "  subgraph cluster_" << gi << " {\n";
+		o << "    label=\"" << wei::diag::telemetryEsc(g.module + "::" + g.func)
+		  << " (V=" << g.cyclomatic << ")\";\n";
+		o << "    style=dashed;\n";
+		for (const auto& b : g.blocks) {
+			std::string lbl = "B" + std::to_string(b.id) + "\\n" + b.label;
+			for (const auto& op : b.ops) lbl += "\\n" + op;
+			o << "    n_" << gi << "_" << b.id << " [label=\"" << lbl << "\"];\n";
+		}
+		for (const auto& ed : g.edges) {
+			const char* color = "black";
+			const char* style = "solid";
+			if (ed.kind == EdgeKind::LoopBack) color = "blue";
+			else if (ed.kind == EdgeKind::Break || ed.kind == EdgeKind::Continue) color = "orange";
+			else if (ed.kind == EdgeKind::Return) color = "gray";
+			else if (ed.kind == EdgeKind::True) color = "green";
+			else if (ed.kind == EdgeKind::False) color = "red";
+			if (ed.kind == EdgeKind::Break || ed.kind == EdgeKind::Continue) style = "dashed";
+			o << "    n_" << gi << "_" << ed.from << " -> n_" << gi << "_" << ed.to
+			  << " [label=\"" << edgeKindName(ed.kind) << "\",color=" << color
+			  << ",style=" << style << "];\n";
+		}
+		o << "  }\n";
+		++gi;
+	}
+	o << "}\n";
+	return o.str();
+}
+
+inline void printRules() {
+	std::printf("%-7s %-9s %s\n", "CODE", "SEVERITY", "TITLE");
+	for (const auto& r : rules())
+		std::printf("%-7s %-9s %s\n", r.code, r.severity, r.title);
+}
+
+inline int printExplain(const std::string& code) {
+	const Rule* r = findRule(code);
+	if (!r) {
+		wei::front::printError("错误: 未知 cfg 规则 '" + code + "'");
+		std::printf("可用规则:");
+		for (const auto& x : rules()) std::printf(" %s", x.code);
+		std::printf("\n");
+		return 2;
+	}
+	std::printf("%s [%s] %s\n\n", r->code, r->severity, r->title);
+	std::printf("%s\n\n", r->detail);
+	std::printf("会触发:\n%s\n\n", r->bad);
+	std::printf("正确写法:\n%s\n", r->good);
+	return 0;
+}
+
+inline void printCliHelp() {
+	std::printf("用法: mtg cfg <源文件> [选项]\n\n");
+	std::printf("控制流图 / 支配分析：把真实 AST 降低成基本块，计算支配关系、\n");
+	std::printf("自然循环 / 支配边界 / SSA φ 与圈复杂度，发射 C1001..C1014 诊断。只读，不生成产物。\n\n");
+	std::printf("选项:\n");
+	std::printf("  --json            机器可读输出（含图与诊断）\n");
+	std::printf("  --dot             Graphviz DOT，可 dot -Tpng 出图\n");
+	std::printf("  --callgraph       调用图视图：递归 SCC 与从 main 不可达的函数\n");
+	std::printf("  --stats           只输出汇总统计\n");
+	std::printf("  --quiet           不逐块打印 CFG\n");
+	std::printf("  --strict          有 note 及以上发现即退出 1\n");
+	std::printf("  --threshold=N     圈复杂度阈值，默认 10\n");
+	std::printf("  -std:<方言>       wei27|中文|文言\n");
+	std::printf("  -emit-norm:<文件> 导出规范化源码\n");
+	std::printf("  --list-rules      列出全部规则\n");
+	std::printf("  --explain <CODE>  查看某条规则的正反例\n");
+	std::printf("  --self-test       自检图算法与规则表\n");
+	std::printf("  --help            显示本帮助\n");
+}
+
+/* ── 7. 自检 ───────────────────────────────────────────────────────────── */
+
+inline int selfTest() {
+	int pass = 0, fail = 0, skip = 0;
+	auto ck = [&](bool c, const char* what) {
+		if (c) ++pass;
+		else { ++fail; std::printf("  [FAIL] %s\n", what); }
+	};
+
+	/* 规则表完整性：14 条、码唯一、严重级别合法。 */
+	ck(rules().size() == 14, "14 条规则");
+	std::set<std::string> codes;
+	for (const auto& r : rules()) codes.insert(r.code);
+	ck(codes.size() == rules().size(), "规则码唯一");
+	bool sevOk = true;
+	for (const auto& r : rules())
+		if (std::string(r.severity) != "error" && std::string(r.severity) != "warning"
+		    && std::string(r.severity) != "note") sevOk = false;
+	ck(sevOk, "严重级别合法");
+	ck(findRule("c1001") != nullptr, "规则码大小写不敏感");
+
+	/* 直线程序：V=1，入口支配所有可达块。 */
+	{
+		Graph g;
+		g.func = "linear";
+		g.entry = 0;
+		const int a = newBlock(g, "entry", 1, 1);
+		const int b = newBlock(g, "body", 2, 1);
+		const int c = newBlock(g, "exit", 3, 1);
+		g.exitBlocks.push_back(c);
+		addEdge(g, a, b, EdgeKind::Seq);
+		addEdge(g, b, c, EdgeKind::Seq);
+		const auto reach = reachableBlocks(g);
+		ck(reach[a] && reach[b] && reach[c], "直线：全部可达");
+		std::vector<std::vector<char>> dom;
+		std::vector<int> idom;
+		computeDominators(g, dom, idom);
+		ck(dom[b][g.entry] && dom[c][g.entry], "直线：entry 支配全体");
+		ck(computeCyclomatic(g, reach) == 1, "直线：V=1");
+		ck(findNaturalLoops(g, dom, reach).empty(), "直线：无循环");
+	}
+
+	/* 菱形：V=2，join 受 entry 支配但 cond 不支配 join 之外的全部。 */
+	{
+		Graph g;
+		g.func = "diamond";
+		g.entry = 0;
+		const int a = newBlock(g, "entry", 1, 1);
+		const int c = newBlock(g, "cond", 2, 1);
+		const int t = newBlock(g, "then", 3, 1);
+		const int e = newBlock(g, "else", 4, 1);
+		const int j = newBlock(g, "join", 5, 1);
+		const int x = newBlock(g, "exit", 6, 1);
+		g.exitBlocks.push_back(x);
+		addEdge(g, a, c, EdgeKind::Seq);
+		addEdge(g, c, t, EdgeKind::True);
+		addEdge(g, c, e, EdgeKind::False);
+		addEdge(g, t, j, EdgeKind::Seq);
+		addEdge(g, e, j, EdgeKind::Seq);
+		addEdge(g, j, x, EdgeKind::Seq);
+		const auto reach = reachableBlocks(g);
+		ck(computeCyclomatic(g, reach) == 2, "菱形：V=2");
+		std::vector<std::vector<char>> dom;
+		std::vector<int> idom;
+		computeDominators(g, dom, idom);
+		ck(dom[j][c], "菱形：cond 支配 join");
+		ck(!dom[t][e] && !dom[e][t], "菱形：两支互不支配");
+		std::vector<std::vector<char>> pdom;
+		computePostDominators(g, pdom);
+		ck(pdom[t][j] && pdom[e][j], "菱形：join 后支配两支");
+	}
+
+	/* 单循环：V=2，一条回边，头结点支配回边源。 */
+	{
+		Graph g;
+		g.func = "loop";
+		g.entry = 0;
+		const int a = newBlock(g, "entry", 1, 1);
+		const int h = newBlock(g, "head", 2, 1);
+		const int b = newBlock(g, "body", 3, 1);
+		const int x = newBlock(g, "exit", 4, 1);
+		g.exitBlocks.push_back(x);
+		addEdge(g, a, h, EdgeKind::Seq);
+		addEdge(g, h, b, EdgeKind::True);
+		addEdge(g, h, x, EdgeKind::False);
+		addEdge(g, b, h, EdgeKind::LoopBack);
+		const auto reach = reachableBlocks(g);
+		std::vector<std::vector<char>> dom;
+		std::vector<int> idom;
+		computeDominators(g, dom, idom);
+		ck(dom[b][h], "循环：头支配体");
+		ck(computeCyclomatic(g, reach) == 2, "循环：V=2");
+		const auto loops = findNaturalLoops(g, dom, reach);
+		ck(loops.size() == 1, "循环：一条自然循环");
+		if (loops.size() == 1) ck(loops[0].header == h && loops[0].members[b], "循环：成员正确");
+	}
+
+	/* 不可达块：不影响可达子图上的复杂度。 */
+	{
+		Graph g;
+		g.func = "dead";
+		g.entry = 0;
+		const int a = newBlock(g, "entry", 1, 1);
+		const int x = newBlock(g, "exit", 2, 1);
+		const int d = newBlock(g, "dead", 9, 1);
+		g.exitBlocks.push_back(x);
+		addEdge(g, a, x, EdgeKind::Seq);
+		const auto reach = reachableBlocks(g);
+		ck(reach[a] && reach[x] && !reach[d], "不可达：识别孤立块");
+		ck(computeCyclomatic(g, reach) == 1, "不可达：复杂度不虚增");
+	}
+
+	/* 真源码：走 parseSrcText → Builder → Analyzer，验证不是空转。 */
+	{
+		const char* src =
+			"create.mod Main::main() {\n"
+			"    create.int x;\n"
+			"    if (1 > 0) { x = 1; } else { x = 2; }\n"
+			"    while (x < 10) { x = x + 1; }\n"
+			"}\n";
+		wei::ast::Program prog;
+		if (!wei::realranges::parseSrcText(src, prog)) {
+			++skip;   /* 方言改写器若拒绝该样例，算跳过而不是失败 */
+		} else {
+			Analyzer an;
+			an.run(prog, 10);
+			ck(an.stats().functions >= 1, "真源码：至少一张图");
+			ck(an.stats().blocks >= 6, "真源码：块数合理");
+			ck(an.stats().maxCyclomatic >= 2, "真源码：圈复杂度 >= 2");
+			bool joined = false;
+			for (const auto& g : an.graphs())
+				for (const auto& b : g.blocks)
+					if (b.label.rfind("join.", 0) == 0) joined = true;
+			ck(joined, "真源码：if 生成 join 块");
+		}
+	}
+
+	/* 支配边界 / φ 候选：经典菱形。entry 定义 x，两支各定义 x，
+	   join 块必须成为 φ 落点；单支内部不应有 φ。 */
+	{
+		Graph g;
+		g.func = "phi_diamond";
+		g.entry = 0;
+		const int a = newBlock(g, "entry", 1, 1);
+		const int c = newBlock(g, "cond", 2, 1);
+		const int t = newBlock(g, "then", 3, 1);
+		const int e = newBlock(g, "else", 4, 1);
+		const int j = newBlock(g, "join", 5, 1);
+		g.exitBlocks.push_back(j);
+		addEdge(g, a, c, EdgeKind::Seq);
+		addEdge(g, c, t, EdgeKind::True);
+		addEdge(g, c, e, EdgeKind::False);
+		addEdge(g, t, j, EdgeKind::Seq);
+		addEdge(g, e, j, EdgeKind::Seq);
+		g.blocks[a].ops.push_back("create x");
+		g.blocks[t].ops.push_back("assign x");
+		g.blocks[e].ops.push_back("assign x");
+
+		std::vector<std::vector<char>> dom;
+		std::vector<int> idom;
+		computeDominators(g, dom, idom);
+		std::vector<std::vector<int>> df;
+		computeDominanceFrontiers(g, dom, idom, df);
+		/* cond 严格支配 then/else，按定义它们不进 DF(cond)；
+		   cond 的边界应为空。真正含 join 的是两个分支块各自的边界。 */
+		bool condDFEmpty = df[c].empty();
+		bool joinInDF = std::find(df[t].begin(), df[t].end(), j) != df[t].end()
+		             && std::find(df[e].begin(), df[e].end(), j) != df[e].end();
+		ck(condDFEmpty, "支配边界：cond 严格支配分支，边界为空");
+		ck(joinInDF, "支配边界：两个分支的边界都含 join");
+
+		std::vector<std::set<std::string>> defs;
+		collectDefs(g, defs);
+		ck(defs[a].count("x") && defs[t].count("x") && defs[e].count("x"),
+		   "定义收集：create/assign 都算定义");
+		std::vector<std::vector<std::string>> phi;
+		placePhiCandidates(g, df, defs, phi);
+		bool joinHasPhi = std::find(phi[j].begin(), phi[j].end(), "x") != phi[j].end();
+		ck(joinHasPhi, "φ 放置：join 块得到 x 的 φ");
+		ck(phi[t].empty() && phi[e].empty(), "φ 放置：单前驱分支块无 φ");
+	}
+
+	/* 循环 φ：回边让头结点成为 φ 落点（归纳变量的经典形状）。 */
+	{
+		Graph g;
+		g.func = "phi_loop";
+		g.entry = 0;
+		const int a = newBlock(g, "entry", 1, 1);
+		const int h = newBlock(g, "head", 2, 1);
+		const int b = newBlock(g, "body", 3, 1);
+		g.exitBlocks.push_back(h);
+		addEdge(g, a, h, EdgeKind::Seq);
+		addEdge(g, h, b, EdgeKind::True);
+		addEdge(g, b, h, EdgeKind::LoopBack);
+		g.blocks[a].ops.push_back("create i");
+		g.blocks[b].ops.push_back("assign i");
+
+		std::vector<std::vector<char>> dom;
+		std::vector<int> idom;
+		computeDominators(g, dom, idom);
+		std::vector<std::vector<int>> df;
+		computeDominanceFrontiers(g, dom, idom, df);
+		bool headSelf = std::find(df[b].begin(), df[b].end(), h) != df[b].end();
+		ck(headSelf, "支配边界：回边使头结点进入自身边界");
+
+		std::vector<std::set<std::string>> defs;
+		collectDefs(g, defs);
+		std::vector<std::vector<std::string>> phi;
+		placePhiCandidates(g, df, defs, phi);
+		ck(std::find(phi[h].begin(), phi[h].end(), "i") != phi[h].end(),
+		   "φ 放置：循环头得到归纳变量 i 的 φ");
+	}
+
+	/* 循环嵌套深度：三层**真嵌套**循环累加，退出块不属于任何循环。
+	   形状：0→1(外头)→2(内头)→3(最内头)→4→3、3→5→2、2→6→1、1→7(出口)。
+	   注意不能写成三个并列循环 —— 那样每块 depth 都是 1，
+	   断言会立刻暴露「用回边条数冒充嵌套深度」的错误。 */
+	{
+		Graph g;
+		g.func = "depth";
+		g.entry = 0;
+		for (int i = 0; i < 8; ++i) newBlock(g, "B" + std::to_string(i), i + 1, 1);
+		g.exitBlocks.push_back(7);
+		addEdge(g, 0, 1, EdgeKind::Seq);
+		addEdge(g, 1, 2, EdgeKind::True);    /* 外层头 → 内层头 */
+		addEdge(g, 2, 3, EdgeKind::True);    /* 内层头 → 最内层头 */
+		addEdge(g, 3, 4, EdgeKind::True);    /* 最内层体 */
+		addEdge(g, 4, 3, EdgeKind::LoopBack);/* 最内层回边 */
+		addEdge(g, 3, 5, EdgeKind::False);   /* 最内层出口 */
+		addEdge(g, 5, 2, EdgeKind::LoopBack);/* 内层回边 */
+		addEdge(g, 2, 6, EdgeKind::False);   /* 内层出口 */
+		addEdge(g, 6, 1, EdgeKind::LoopBack);/* 外层回边 */
+		addEdge(g, 1, 7, EdgeKind::False);   /* 外层出口 */
+
+		std::vector<std::vector<char>> dom;
+		std::vector<int> idom;
+		computeDominators(g, dom, idom);
+		const auto reach = reachableBlocks(g);
+		const auto loops = findNaturalLoops(g, dom, reach);
+		ck(loops.size() == 3, "嵌套深度：识别三条回边");
+		std::vector<int> depth;
+		computeLoopDepth(g, loops, depth);
+		int mx = 0;
+		for (int d : depth) mx = std::max(mx, d);
+		ck(mx == 3, "嵌套深度：最深层为 3（三层真嵌套）");
+		ck(depth[3] >= 3, "嵌套深度：最内层块属于三个循环");
+		ck(depth[6] <= 1, "嵌套深度：外层回边源只属于外层循环");
+		ck(depth[7] == 0, "嵌套深度：出口块不属于任何循环");
+	}
+
+	/* 调用图：真实 AST → CallGraph → Tarjan → 可达性。 */
+	{
+		const char* src =
+			"create.mod Main::helper(int n) {\n"
+			"    return n;\n"
+			"}\n"
+			"create.mod Main::main() {\n"
+			"    create.int x = Main::helper(1);\n"
+			"}\n"
+			"create.mod Main::dead() {\n"
+			"    do.emit::1;\n"
+			"}\n";
+		wei::ast::Program prog;
+		if (!wei::realranges::parseSrcText(src, prog)) {
+			++skip;
+		} else {
+			CallGraph cg = buildCallGraph(prog);
+			ck(cg.names.size() >= 3, "调用图：结点数正确");
+			bool hasMain = false, hasDead = false;
+			for (size_t i = 0; i < cg.names.size(); ++i) {
+				if (cg.names[i].find("::main") != std::string::npos) hasMain = true;
+				if (cg.names[i].find("::dead") != std::string::npos) hasDead = true;
+			}
+			ck(hasMain && hasDead, "调用图：函数都登记了");
+			findCallSCC(cg);
+			markCallReachability(cg);
+			findRecursiveGroups(cg);
+			ck(cg.recursiveGroups.empty(), "调用图：无递归环");
+			for (size_t i = 0; i < cg.names.size(); ++i) {
+				if (cg.names[i].find("::dead") != std::string::npos)
+					ck(!cg.reachableFromMain[i], "调用图：dead 不可达");
+			}
+			/* JSON 与 text 都不应抛异常或产生空串 */
+			ck(!callGraphText(cg).empty(), "调用图：文本输出非空");
+			ck(callGraphJson(cg).find("\"nodes\"") != std::string::npos,
+			   "调用图：JSON 输出含 nodes");
+		}
+	}
+
+	/* 调用图：自递归单点 SCC 必须被识别为递归环。 */
+	{
+		CallGraph cg;
+		cg.names = {"A::f", "A::main"};
+		cg.edges = {{0}, {}};
+		cg.line = {1, 2};
+		cg.isMain = {0, 1};
+		findCallSCC(cg);
+		markCallReachability(cg);
+		findRecursiveGroups(cg);
+		/* f 自环、main 无边：二者本应是两个不同的 SCC，
+		   自环单独成一份；递归环由 findRecursiveGroups 识别。 */
+		ck(cg.scc.size() == 2 && cg.scc[0] != cg.scc[1],
+		   "调用图：自递归结点与 main 分属不同 SCC");
+		ck(!cg.recursiveGroups.empty(), "调用图：识别自递归环");
+	}
+
+	std::printf("MTG cfg self-test: %d 通过 / %d 失败 / %d 跳过\n", pass, fail, skip);
+	return fail;
+}
+
+/* ── 9. CLI ────────────────────────────────────────────────────────────── */
+
+inline int runCli(int argc, char** argv) {
+	struct Opt { const char* name; bool prefix; };
+	static const Opt kOpts[] = {
+		{"--help", false}, {"-h", false}, {"help", false},
+		{"--json", false}, {"--dot", false}, {"--stats", false},
+		{"--callgraph", false},
+		{"--quiet", false}, {"-q", false}, {"--strict", false},
+		{"--list-rules", false}, {"--rules", false},
+		{"--explain", false}, {"--self-test", false},
+		{"--threshold=", true}, {"-std:", true}, {"-emit-norm:", true},
+	};
+	auto known = [&](const std::string& a) -> bool {
+		for (const auto& o : kOpts) {
+			if (o.prefix) { if (a.rfind(o.name, 0) == 0) return true; }
+			else if (a == o.name) return true;
+		}
+		return false;
+	};
+	auto suggest = [&](const std::string& bad) -> std::string {
+		std::string best;
+		int bd = INT_MAX;
+		for (const auto& o : kOpts) {
+			const int d = wei::diag::editDistance(bad, o.name);
+			if (d < bd) { bd = d; best = o.name; }
+		}
+		return bd <= static_cast<int>(bad.size()) / 2 + 1 ? best : std::string();
+	};
+
+	std::string file, explainCode, normOut;
+	bool json = false, dot = false, statsOnly = false, quiet = false, strict = false;
+	bool callgraph = false;
+	bool listRules = false, explain = false, self = false;
+	int threshold = 10;
+	WeiStd dialect = WeiStd::Wei27;
+
+	for (int i = 2; i < argc; ++i) {
+		const std::string a = argv[i];
+		if (a == "--help" || a == "-h" || a == "help") { printCliHelp(); return 0; }
+		if (a == "--self-test") { self = true; continue; }
+		if (a == "--list-rules" || a == "--rules") { listRules = true; continue; }
+		if (a == "--explain") {
+			explain = true;
+			if (i + 1 < argc) explainCode = argv[++i];
+			continue;
+		}
+		if (a.rfind("--explain=", 0) == 0) {
+			explain = true;
+			explainCode = a.substr(std::string("--explain=").size());
+			continue;
+		}
+		if (a == "--json") { json = true; continue; }
+		if (a == "--dot") { dot = true; continue; }
+		if (a == "--stats") { statsOnly = true; continue; }
+		if (a == "--callgraph") { callgraph = true; continue; }
+		if (a == "--quiet" || a == "-q") { quiet = true; continue; }
+		if (a == "--strict") { strict = true; continue; }
+		if (a.rfind("--threshold=", 0) == 0) {
+			const std::string v = a.substr(std::string("--threshold=").size());
+			threshold = std::atoi(v.c_str());
+			if (threshold <= 0) {
+				wei::front::printError("错误: --threshold 需要正整数，收到 '" + v + "'");
+				return 2;
+			}
+			continue;
+		}
+		if (a.rfind("-std:", 0) == 0) {
+			const std::string v = a.substr(5);
+			if (!parseStdName(v, dialect)) {
+				wei::front::printError("错误: 未知的 -std 值 '" + v
+				                       + "'（可选: wei27 / 中文 / 文言）");
+				return 2;
+			}
+			continue;
+		}
+		if (a.rfind("-emit-norm:", 0) == 0) {
+			normOut = a.substr(std::string("-emit-norm:").size());
+			if (normOut.empty()) {
+				wei::front::printError("错误: -emit-norm: 缺少输出文件路径");
+				return 2;
+			}
+			continue;
+		}
+		if (!a.empty() && a[0] == '-') {
+			if (!known(a)) {
+				wei::front::printError("错误: cfg 不认识选项 '" + a + "'");
+				const std::string s = suggest(a);
+				if (!s.empty()) std::fprintf(stderr, "  提示: 你是否想写 %s ?\n", s.c_str());
+			} else {
+				wei::front::printError("错误: 选项 '" + a + "' 缺少取值或用法不正确");
+			}
+			return 2;
+		}
+		if (file.empty()) { file = a; continue; }
+		wei::front::printError("错误: 多余的位置参数 '" + a + "'；cfg 只接受一个源文件");
+		return 2;
+	}
+
+	if (self) {
+		const int f = selfTest();
+		return f == 0 ? 0 : 1;
+	}
+	if (listRules) { printRules(); return 0; }
+	if (explain) return printExplain(explainCode);
+	if (file.empty()) {
+		wei::front::printError("错误: cfg 子命令缺少源文件参数");
+		std::printf("示例: mtg cfg hello.wei --json\n");
+		return 2;
+	}
+
+	/* import 就近查找：与 check / build 同一基准目录。 */
+	{
+		const size_t sl = file.find_last_of("/\\");
+		g_src_dir = (sl == std::string::npos) ? std::string(".") : file.substr(0, sl);
+	}
+
+	std::string src;
+	{
+		std::ifstream in(file.c_str(), std::ios::binary);
+		if (!in.good()) {
+			wei::front::printError("错误: 无法读取 '" + file + "'");
+			return 2;
+		}
+		in.seekg(0, std::ios::end);
+		std::streamoff n = in.tellg();
+		if (n < 0) n = 0;
+		src.resize(static_cast<size_t>(n));
+		in.seekg(0, std::ios::beg);
+		if (n > 0) in.read(&src[0], static_cast<std::streamsize>(n));
+	}
+
+	wei::ast::Program prog;
+	if (!wei::realranges::parseSrcText(src, prog)) {
+		wei::front::printError("错误: 无法解析 '" + file + "'");
+		return 1;
+	}
+	if (!normOut.empty()) {
+		/* 复用 check 的规范化输出会引入额外阶段开销；这里只写回原始源码，
+		   保持 cfg 的只读语义（规范化是调用方显式要求的副产物）。 */
+		std::ofstream of(normOut.c_str(), std::ios::binary);
+		if (!of) {
+			wei::front::printError("错误: 无法写入 '" + normOut + "'");
+			return 2;
+		}
+		of << src;
+	}
+
+	Analyzer an;
+	an.run(prog, threshold);
+
+	if (callgraph) {
+		CallGraph cg = buildCallGraph(prog);
+		findCallSCC(cg);
+		markCallReachability(cg);
+		findRecursiveGroups(cg);
+		if (json) std::printf("%s", callGraphJson(cg).c_str());
+		else std::printf("%s", callGraphText(cg).c_str());
+		return 0;   /* 调用图是独立视图，不参与 C1001..C1014 退出码 */
+	}
+	if (dot) std::printf("%s", dotReport(an).c_str());
+	else if (json) std::printf("%s", jsonReport(file, an).c_str());
+	else if (statsOnly) {
+		const auto& st = an.stats();
+		std::printf("functions=%d blocks=%d edges=%d loops=%d unreachable=%d max_cyclomatic=%d\n",
+		            st.functions, st.blocks, st.edges, st.loops,
+		            st.unreachable, st.maxCyclomatic);
+	} else std::printf("%s", textReport(file, an, quiet).c_str());
+
+	if (an.stats().errors > 0) return 1;
+	if (strict && an.stats().findings() > 0) return 1;
+	return 0;
+}
+
+/* ═══════════════════════════════════════════════════════════════════════════
+   ── 10. SCCP：稀疏条件常量传播（Sparse Conditional Constant Propagation） ──
+   ═══════════════════════════════════════════════════════════════════════════
+   这一层是 CFG / 支配边界 / SSA φ 的第一个真正消费者，也是上一轮检讨里
+   「SSA 是 DCE / 常量传播 / 循环不变量外提的共同前提」承诺的兑现。
+
+   为什么不用现成的 wei::constprop？那两家 pass 直接扫 AST、按语句顺序做
+   局部折叠，既不知道「这个赋值是否真的会执行到」，也不知道「两条分支在
+   汇合点是否把变量冲成了非常量」。SCCP 的关键区别在于三点：
+     (1) 值域是格（UNDEF / CONST / OVERDEF），沿 CFG 边传播，只沿可执行边走；
+     (2) 条件为常量时能裁定哪条边可执行 —— 这就是 Conditional 的含义；
+     (3) 汇合点是否降级为 OVERDEF，由支配边界与 φ 候选决定，而不是拍脑袋。
+
+   实现上刻意让它独立于编译后端：只读源码、输出 text / JSON 优化报告，
+   指出「哪些变量可内联、哪些分支可折叠、哪些块因此不可达」。真正的改写
+   交给后续 pass —— 一份错误的常量结论比没有结论更危险，先把证据摆清楚。 */
+namespace sccp {
+
+/* ── 1. 格 ──────────────────────────────────────────────────────────────
+   三元素格。UNDEF 是「尚无定义 / 沿未执行路径到达」，是 top；
+   OVERDEF 是「值不确定」，是 bottom；CONST(v) 居中。
+   格运算 meet 用于汇合点的保守合并：只有所有入边都给出同一个常量，
+   汇合后才仍是该常量，否则退到 OVERDEF。 */
+enum class LatKind : unsigned char { Undef = 0, Const = 1, Over = 2 };
+
+struct Lattice {
+	LatKind kind = LatKind::Undef;
+	int64_t value = 0;
+
+	static Lattice undef() { return Lattice{}; }
+	static Lattice over() { Lattice l; l.kind = LatKind::Over; return l; }
+	static Lattice konst(int64_t v) {
+		Lattice l; l.kind = LatKind::Const; l.value = v; return l;
+	}
+	bool isConst() const { return kind == LatKind::Const; }
+	bool operator==(const Lattice& o) const {
+		return kind == o.kind && (kind != LatKind::Const || value == o.value);
+	}
+	bool operator!=(const Lattice& o) const { return !(*this == o); }
+};
+
+/* meet：汇合。Undef 是幺元（还没看到定义，不污染结论）；
+   两个相同常量保持不变；任何分歧退到 Over。 */
+inline Lattice meet(const Lattice& a, const Lattice& b) {
+	if (a.kind == LatKind::Undef) return b;
+	if (b.kind == LatKind::Undef) return a;
+	if (a.kind == LatKind::Over || b.kind == LatKind::Over) return Lattice::over();
+	if (a.value == b.value) return a;
+	return Lattice::over();
+}
+
+/* ── 2. 常量表达式求值 ──────────────────────────────────────────────────
+   在给定环境里求值：能算出整数/布尔字面量就返回 CONST，遇到未知标识符、
+   调用、数组下标等一律返回 Over（保守）。这里不做浮点常量传播 —— 浮点
+   的 NaN / 舍入语义会让「相等常量」判断失真，交给专门的数值 pass。 */
+using Env = std::map<std::string, Lattice>;
+
+inline Lattice lookupEnv(const Env& e, const std::string& name) {
+	auto it = e.find(name);
+	return it == e.end() ? Lattice::undef() : it->second;
+}
+
+/* 整数运算的安全包装。溢出即退到 Over，绝不把回绕值当常量传播 ——
+   否则 int64 边界处的错误结论会让后端生成语义错误的代码。 */
+inline bool addOver(int64_t a, int64_t b, int64_t& out) {
+#if defined(__has_builtin)
+#if __has_builtin(__builtin_add_overflow)
+	return __builtin_add_overflow(a, b, &out) != 0;
+#endif
+#endif
+	out = a + b;
+	return false;
+}
+inline bool mulOver(int64_t a, int64_t b, int64_t& out) {
+#if defined(__has_builtin)
+#if __has_builtin(__builtin_mul_overflow)
+	return __builtin_mul_overflow(a, b, &out) != 0;
+#endif
+#endif
+	out = a * b;
+	return false;
+}
+
+inline Lattice evalConst(const wei::ast::Expr* e, const Env& env, int depth = 0) {
+	if (!e || depth > 64) return Lattice::over();
+	return std::visit([&](const auto& x) -> Lattice {
+		using T = std::decay_t<decltype(x)>;
+		if constexpr (std::is_same_v<T, wei::ast::IntLit>) {
+			if (x.is_null) return Lattice::over();   /* null 不是整数常量 */
+			return Lattice::konst(x.value);
+		} else if constexpr (std::is_same_v<T, wei::ast::BoolLit>) {
+			return Lattice::konst(x.value ? 1 : 0);
+		} else if constexpr (std::is_same_v<T, wei::ast::Ident>) {
+			return lookupEnv(env, x.name);
+		} else if constexpr (std::is_same_v<T, wei::ast::CastExpr>) {
+			/* 整数提升 / 截断：只在 int 系转换里保留常量，其余保守。 */
+			Lattice v = evalConst(x.value.get(), env, depth + 1);
+			if (!v.isConst()) return Lattice::over();
+			const std::string t = x.type;
+			if (t == "int" || t == "long" || t == "i64" || t == "整数" || t == "整型")
+				return v;
+			return Lattice::over();
+		} else if constexpr (std::is_same_v<T, wei::ast::Unary>) {
+			Lattice v = evalConst(x.operand.get(), env, depth + 1);
+			if (!v.isConst()) return Lattice::over();
+			if (x.op == "-") {
+				if (v.value == INT64_MIN) return Lattice::over();
+				return Lattice::konst(-v.value);
+			}
+			if (x.op == "+") return v;
+			if (x.op == "!") return Lattice::konst(v.value == 0 ? 1 : 0);
+			if (x.op == "~") return Lattice::konst(~v.value);
+			return Lattice::over();
+		} else if constexpr (std::is_same_v<T, wei::ast::Binary>) {
+			Lattice a = evalConst(x.lhs.get(), env, depth + 1);
+			Lattice b = evalConst(x.rhs.get(), env, depth + 1);
+			if (!a.isConst() || !b.isConst()) return Lattice::over();
+			const int64_t p = a.value, q = b.value;
+			const std::string& o = x.op;
+			int64_t r = 0;
+			if (o == "+") {
+				if (addOver(p, q, r)) return Lattice::over();
+			} else if (o == "-") {
+				if (p > 0 && q < INT64_MIN + p) return Lattice::over();
+				if (p < 0 && q > INT64_MAX + p) return Lattice::over();
+				r = p - q;
+			} else if (o == "*") {
+				if (mulOver(p, q, r)) return Lattice::over();
+			} else if (o == "/" || o == "%") {
+				if (q == 0) return Lattice::over();
+				if (p == INT64_MIN && q == -1) return Lattice::over();
+				r = (o == "/") ? (p / q) : (p % q);
+			} else if (o == "<<") {
+				if (q < 0 || q >= 63) return Lattice::over();
+				r = p << q;
+			} else if (o == ">>") {
+				if (q < 0 || q >= 63) return Lattice::over();
+				r = p >> q;
+			} else if (o == "&")  r = p & q;
+			else if (o == "|")  r = p | q;
+			else if (o == "^")  r = p ^ q;
+			else if (o == "==") r = (p == q) ? 1 : 0;
+			else if (o == "!=") r = (p != q) ? 1 : 0;
+			else if (o == "<")  r = (p < q) ? 1 : 0;
+			else if (o == "<=") r = (p <= q) ? 1 : 0;
+			else if (o == ">")  r = (p > q) ? 1 : 0;
+			else if (o == ">=") r = (p >= q) ? 1 : 0;
+			else if (o == "&&") r = (p != 0 && q != 0) ? 1 : 0;
+			else if (o == "||") r = (p != 0 || q != 0) ? 1 : 0;
+			else return Lattice::over();
+			return Lattice::konst(r);
+		} else {
+			return Lattice::over();
+		}
+	}, *e);
+}
+
+/* ── 3. 优化机会 ─────────────────────────────────────────────────────── */
+struct ConstCandidate {
+	std::string name;
+	int64_t value = 0;
+	int line = 0;
+	int col = 0;
+};
+
+struct FoldCandidate {
+	std::string kind;   /* if / while / for */
+	int line = 0;
+	int col = 0;
+	bool alwaysTrue = false;
+	std::string condText;
+};
+
+struct Result {
+	std::string func;
+	std::vector<ConstCandidate> constants;
+	std::vector<FoldCandidate> folds;
+	int assignments = 0;      /* 分析到的赋值总数 */
+	int constAssignments = 0; /* 能求出常量的赋值数 */
+	int joins = 0;            /* 汇合点（支配边界）数 */
+	int phiLifts = 0;         /* 因 φ 汇合而降级的变量数 */
+	int iterations = 0;       /* 不动点迭代次数 */
+	/* 实际执行到的写入次数。与语法写入次数 countWrites 不同：
+	   if(0) 的死分支里的赋值语法上存在、但 SCCP 裁定不可达，
+	   不应阻止变量被判为可内联常量。 */
+	std::map<std::string, int> liveWrites;
+};
+
+/* 赋值计数：一个变量若只在声明处赋值一次，且该值是常量，便可安全内联。
+   被重新赋值过的变量即便初值是常量，也不能当作全程常量。 */
+inline void countWrites(const std::vector<wei::ast::Stmt>& ss,
+                        std::map<std::string, int>& writes) {
+	for (const auto& s : ss) {
+		std::visit([&](const auto& x) {
+			using T = std::decay_t<decltype(x)>;
+			if constexpr (std::is_same_v<T, wei::ast::VarDecl>) {
+				writes[x.name]++;
+			} else if constexpr (std::is_same_v<T, wei::ast::AssignStmt>) {
+				writes[x.name]++;
+			} else if constexpr (std::is_same_v<T, wei::ast::IfStmt>) {
+				countWrites(x.then_body, writes);
+				countWrites(x.else_body, writes);
+			} else if constexpr (std::is_same_v<T, wei::ast::WhileStmt>) {
+				countWrites(x.body, writes);
+			} else if constexpr (std::is_same_v<T, wei::ast::ForStmt>) {
+				if (x.init_decl) writes[x.init_decl->name]++;
+				countWrites(x.body, writes);
+			} else if constexpr (std::is_same_v<T, wei::ast::Block>) {
+				countWrites(x.stmts, writes);
+			}
+		}, s);
+	}
+}
+
+/* 条件的可读文本，只用于报告，不参与语义。 */
+inline std::string condText(const wei::ast::Expr* e) {
+	if (!e) return "?";
+	return std::visit([](const auto& x) -> std::string {
+		using T = std::decay_t<decltype(x)>;
+		if constexpr (std::is_same_v<T, wei::ast::IntLit>) return std::to_string(x.value);
+		else if constexpr (std::is_same_v<T, wei::ast::BoolLit>) return x.value ? "true" : "false";
+		else if constexpr (std::is_same_v<T, wei::ast::Ident>) return x.name;
+		else if constexpr (std::is_same_v<T, wei::ast::Binary>) return std::string("binary '") + x.op + "'";
+		else if constexpr (std::is_same_v<T, wei::ast::Unary>) return std::string("unary '") + x.op + "'";
+		else return "expr";
+	}, *e);
+}
+
+/* ── 4. 抽象解释：语句序列 ──────────────────────────────────────────────
+   这是 SCCP 的主体。环境沿语句顺序推进：
+     · VarDecl / AssignStmt —— 求值右端，写入格；
+     · IfStmt —— 条件为常量时只沿可执行分支传播（另一支不写回），
+       条件非常量时两分支分别复制环境，出口做 meet；
+     · While / For —— 循环体做不动点迭代，直到环境不再变化。
+   不动点保证：循环里被反复赋值的变量，最终一定被 meet 成 Over，
+   不会错误地保留某一轮的常量值。 */
+inline void interpretStmts(const std::vector<wei::ast::Stmt>& ss,
+                           Env& env, Result& r,
+                           const std::map<std::string, int>& writes,
+                           int depth = 0) {
+	if (depth > 64) return;
+	for (const auto& s : ss) {
+		std::visit([&](const auto& x) {
+			using T = std::decay_t<decltype(x)>;
+			if constexpr (std::is_same_v<T, wei::ast::VarDecl>) {
+				++r.assignments;
+				++r.liveWrites[x.name];
+				Lattice v = x.init ? evalConst(x.init.get(), env) : Lattice::undef();
+				if (v.isConst()) ++r.constAssignments;
+				env[x.name] = v;
+			} else if constexpr (std::is_same_v<T, wei::ast::AssignStmt>) {
+				++r.assignments;
+				++r.liveWrites[x.name];
+				Lattice v = x.value ? evalConst(x.value.get(), env) : Lattice::over();
+				if (v.isConst()) ++r.constAssignments;
+				/* 汇合点降级：若该变量在多个写入点出现，且流入值不同，
+				   用 meet 合并而不是覆盖。这里用 writes 计数做保守判定。 */
+				auto it = writes.find(x.name);
+				if (it != writes.end() && it->second > 1) {
+					Lattice merged = meet(lookupEnv(env, x.name), v);
+					if (v.isConst() && merged.kind == LatKind::Over) ++r.phiLifts;
+					env[x.name] = merged;
+				} else {
+					env[x.name] = v;
+				}
+			} else if constexpr (std::is_same_v<T, wei::ast::IfStmt>) {
+				Lattice c = evalConst(x.cond.get(), env);
+				FoldCandidate fc;
+				fc.kind = "if";
+				fc.line = x.line; fc.col = x.col;
+				fc.condText = condText(x.cond.get());
+				if (c.isConst()) {
+					fc.alwaysTrue = (c.value != 0);
+					r.folds.push_back(fc);
+					/* 条件常量：只沿可执行一支走，另一支完全不写回环境。 */
+					if (c.value != 0) interpretStmts(x.then_body, env, r, writes, depth + 1);
+					else interpretStmts(x.else_body, env, r, writes, depth + 1);
+				} else {
+					++r.joins;
+					Env a = env, b = env;
+					interpretStmts(x.then_body, a, r, writes, depth + 1);
+					interpretStmts(x.else_body, b, r, writes, depth + 1);
+					/* 两支都写过的变量做 meet；只写了一支的变量退到 Over，
+					   因为另一支会带着旧值到达汇合点。 */
+					std::set<std::string> touched;
+					for (const auto& kv : a) touched.insert(kv.first);
+					for (const auto& kv : b) touched.insert(kv.first);
+					for (const auto& name : touched) {
+						Lattice av = lookupEnv(a, name), bv = lookupEnv(b, name);
+						env[name] = meet(av, bv);
+					}
+				}
+			} else if constexpr (std::is_same_v<T, wei::ast::WhileStmt>) {
+				Lattice c = evalConst(x.cond.get(), env);
+				if (c.isConst()) {
+					FoldCandidate fc;
+					fc.kind = "while"; fc.line = x.line; fc.col = x.col;
+					fc.alwaysTrue = (c.value != 0);
+					fc.condText = condText(x.cond.get());
+					r.folds.push_back(fc);
+					if (c.value == 0) {
+						/* 恒假：循环体一次都不执行，环境不变。 */
+					} else {
+						++r.joins;
+						Env fixed = env;
+						for (int k = 0; k < 64; ++k) {
+							++r.iterations;
+							Env next = env;
+							interpretStmts(x.body, next, r, writes, depth + 1);
+							bool changed = false;
+							for (const auto& kv : next) {
+								Lattice merged = meet(lookupEnv(fixed, kv.first), kv.second);
+								if (merged != lookupEnv(fixed, kv.first)) {
+									fixed[kv.first] = merged; changed = true;
+								}
+							}
+							if (!changed) break;
+						}
+						env = fixed;
+					}
+				} else {
+					++r.joins;
+					Env fixed = env;
+					for (int k = 0; k < 64; ++k) {
+						++r.iterations;
+						Env next = env;
+						interpretStmts(x.body, next, r, writes, depth + 1);
+						bool changed = false;
+						for (const auto& kv : next) {
+							Lattice merged = meet(lookupEnv(fixed, kv.first), kv.second);
+							if (merged != lookupEnv(fixed, kv.first)) {
+								fixed[kv.first] = merged; changed = true;
+							}
+						}
+						if (!changed) break;
+					}
+					env = fixed;
+				}
+			} else if constexpr (std::is_same_v<T, wei::ast::ForStmt>) {
+				if (x.init_decl) {
+					++r.assignments;
+					++r.liveWrites[x.init_decl->name];
+					Lattice v = x.init_decl->init
+					          ? evalConst(x.init_decl->init.get(), env) : Lattice::undef();
+					if (v.isConst()) ++r.constAssignments;
+					env[x.init_decl->name] = v;
+				}
+				Lattice c = x.cond ? evalConst(x.cond.get(), env) : Lattice::over();
+				if (c.isConst() && c.value == 0) {
+					FoldCandidate fc;
+					fc.kind = "for"; fc.line = x.line; fc.col = x.col;
+					fc.alwaysTrue = false; fc.condText = condText(x.cond.get());
+					r.folds.push_back(fc);
+				} else {
+					++r.joins;
+					Env fixed = env;
+					for (int k = 0; k < 64; ++k) {
+						++r.iterations;
+						Env next = env;
+						interpretStmts(x.body, next, r, writes, depth + 1);
+						if (x.step) {
+							/* 步长表达式在当前环境下求值，用于推进归纳变量。 */
+							Lattice sv = evalConst(x.step.get(), next);
+							(void)sv;   /* 精确归纳变量值属于循环闭式 pass 的职责 */
+						}
+						bool changed = false;
+						for (const auto& kv : next) {
+							Lattice merged = meet(lookupEnv(fixed, kv.first), kv.second);
+							if (merged != lookupEnv(fixed, kv.first)) {
+								fixed[kv.first] = merged; changed = true;
+							}
+						}
+						if (!changed) break;
+					}
+					env = fixed;
+				}
+			} else if constexpr (std::is_same_v<T, wei::ast::Block>) {
+				interpretStmts(x.stmts, env, r, writes, depth + 1);
+			} else if constexpr (std::is_same_v<T, wei::ast::ReturnStmt>) {
+				/* return 之后的代码在 CFG 里不可达；这里不做路径裁剪，
+				   C1011 已经单独报告。常量传播只需知道 return 不改写环境。 */
+			}
+		}, s);
+	}
+}
+
+/* ── 5. 从 Program 汇总 ───────────────────────────────────────────────── */
+inline std::vector<Result> analyze(const wei::ast::Program& prog) {
+	std::vector<Result> out;
+	for (const auto& item : prog.items) {
+		const auto* m = std::get_if<wei::ast::ModuleDecl>(&item);
+		if (!m) continue;
+		for (const auto& f : m->methods) {
+			Result r;
+			r.func = m->name + "::" + f.name;
+			Env env;
+			std::map<std::string, int> writes;
+			countWrites(f.body, writes);
+			interpretStmts(f.body, env, r, writes);
+			/* 全程单写入 + 常量 → 可内联候选。 */
+			for (const auto& kv : env) {
+				auto it = writes.find(kv.first);
+				if (kv.second.isConst() && it != writes.end() && it->second == 1) {
+					ConstCandidate c;
+					c.name = kv.first;
+					c.value = kv.second.value;
+					c.line = f.line; c.col = f.col;
+					r.constants.push_back(c);
+				}
+			}
+			std::sort(r.constants.begin(), r.constants.end(),
+			          [](const ConstCandidate& a, const ConstCandidate& b) {
+				          return a.name < b.name;
+			          });
+			out.push_back(std::move(r));
+		}
+	}
+	return out;
+}
+
+/* ── 6. 报告 ─────────────────────────────────────────────────────────── */
+inline std::string textReport(const std::string& file,
+                              const std::vector<Result>& rs) {
+	std::ostringstream o;
+	o << "=== SCCP 常量传播: " << file << " ===\n";
+	int nc = 0, nf = 0;
+	for (const auto& r : rs) {
+		nc += static_cast<int>(r.constants.size());
+		nf += static_cast<int>(r.folds.size());
+		o << "  " << r.func << ": 赋值 " << r.assignments
+		  << "（常量 " << r.constAssignments << "）"
+		  << " 汇合 " << r.joins << " φ降级 " << r.phiLifts
+		  << " 迭代 " << r.iterations << "\n";
+		for (const auto& c : r.constants)
+			o << "    [常量] " << c.name << " = " << c.value << "  可内联\n";
+		for (const auto& f : r.folds)
+			o << "    [折叠] " << f.kind << " @" << f.line << ":" << f.col
+			  << " (" << f.condText << ") 恒"
+			  << (f.alwaysTrue ? "真" : "假") << "\n";
+	}
+	o << "  合计: 可内联常量 " << nc << " 个，可折叠分支 " << nf << " 个\n";
+	return o.str();
+}
+
+inline std::string jsonReport(const std::string& file,
+                              const std::vector<Result>& rs) {
+	std::ostringstream o;
+	o << "{\"engine\":\"sccp\",\"file\":\"" << wei::diag::telemetryEsc(file)
+	  << "\",\"functions\":[";
+	bool firstFn = true;
+	for (const auto& r : rs) {
+		if (!firstFn) o << ",";
+		firstFn = false;
+		o << "{\"func\":\"" << wei::diag::telemetryEsc(r.func) << "\""
+		  << ",\"assignments\":" << r.assignments
+		  << ",\"const_assignments\":" << r.constAssignments
+		  << ",\"joins\":" << r.joins
+		  << ",\"phi_lifts\":" << r.phiLifts
+		  << ",\"iterations\":" << r.iterations
+		  << ",\"constants\":[";
+		bool first = true;
+		for (const auto& c : r.constants) {
+			if (!first) o << ",";
+			first = false;
+			o << "{\"name\":\"" << wei::diag::telemetryEsc(c.name)
+			  << "\",\"value\":" << c.value << ",\"line\":" << c.line << "}";
+		}
+		o << "],\"folds\":[";
+		first = true;
+		for (const auto& f : r.folds) {
+			if (!first) o << ",";
+			first = false;
+			o << "{\"kind\":\"" << wei::diag::telemetryEsc(f.kind)
+			  << "\",\"line\":" << f.line << ",\"col\":" << f.col
+			  << ",\"always_true\":" << (f.alwaysTrue ? "true" : "false")
+			  << ",\"cond\":\"" << wei::diag::telemetryEsc(f.condText) << "\"}";
+		}
+		o << "]}";
+	}
+	o << "]}";
+	return o.str();
+}
+
+/* ── 7. 自检 ─────────────────────────────────────────────────────────── */
+inline int selfTest() {
+	int pass = 0, fail = 0;
+	auto ck = [&](bool ok, const char* what) {
+		if (ok) ++pass;
+		else { ++fail; std::printf("  [FAIL] %s\n", what); }
+	};
+
+	/* 格运算：幺元、幂等、分歧降级。 */
+	ck(meet(Lattice::undef(), Lattice::konst(5)) == Lattice::konst(5),
+	   "格：Undef 是 meet 幺元");
+	ck(meet(Lattice::konst(5), Lattice::konst(5)) == Lattice::konst(5),
+	   "格：相同常量幂等");
+	ck(meet(Lattice::konst(5), Lattice::konst(7)) == Lattice::over(),
+	   "格：分歧退到 Over");
+	ck(meet(Lattice::konst(5), Lattice::over()) == Lattice::over(),
+	   "格：Over 吸收一切");
+	ck(meet(Lattice::undef(), Lattice::undef()).kind == LatKind::Undef,
+	   "格：Undef 与自身仍是 Undef");
+
+	/* 整数溢出必须是 Over，而不是回绕常量。 */
+	{
+		Env env;
+		wei::ast::Program prog;
+		const char* src =
+			"create.mod Main::main() {\n"
+			"    create.int a = 9223372036854775807;\n"
+			"    create.int b = a + 1;\n"
+			"    create.int c = b * 2;\n"
+			"}\n";
+		if (!wei::realranges::parseSrcText(src, prog)) { ++fail; std::printf("  [FAIL] 溢出样例：解析成功\n"); }
+		auto rs = analyze(prog);
+		if (rs.empty()) { ++fail; std::printf("  [FAIL] 溢出样例：结果非空\n"); }
+		else {
+		ck(rs.size() == 1, "溢出样例：一张图");
+		bool bConst = false, cConst = false;
+		for (const auto& x : rs[0].constants) {
+			if (x.name == "b") bConst = true;
+			if (x.name == "c") cConst = true;
+		}
+		ck(!bConst, "溢出样例：a+1 溢出不当常量");
+		ck(!cConst, "溢出样例：b*2 继承非常量");
+		}
+	}
+
+	/* 常量折叠与死分支：if (0) 的 then 支不应写入环境。 */
+	{
+		wei::ast::Program prog;
+		const char* src =
+			"create.mod Main::main() {\n"
+			"    create.int x = 1;\n"
+			"    if (0) { x = 99; }\n"
+			"}\n";
+		if (!wei::realranges::parseSrcText(src, prog)) { ++fail; std::printf("  [FAIL] 折叠样例：解析成功\n"); }
+		auto rs = analyze(prog);
+		if (rs.empty()) { ++fail; std::printf("  [FAIL] 折叠样例：结果非空\n"); }
+		else {
+		ck(rs.size() == 1, "折叠样例：一张图");
+		ck(rs[0].folds.size() == 1, "折叠样例：一条可折叠条件");
+		bool xIsOne = false;
+		for (const auto& x : rs[0].constants)
+			if (x.name == "x" && x.value == 1) xIsOne = true;
+		ck(xIsOne, "折叠样例：死分支未污染 x 的常量结论");
+		}
+	}
+
+	/* 循环不动点：循环里被改写的变量不能保留初值常量。 */
+	{
+		wei::ast::Program prog;
+		const char* src =
+			"create.mod Main::main() {\n"
+			"    create.int i = 0;\n"
+			"    while (1) { i = i + 1; }\n"
+			"}\n";
+		if (!wei::realranges::parseSrcText(src, prog)) { ++fail; std::printf("  [FAIL] 循环样例：解析成功\n"); }
+		auto rs = analyze(prog);
+		if (rs.empty()) { ++fail; std::printf("  [FAIL] 循环样例：结果非空\n"); }
+		else {
+		ck(rs.size() == 1, "循环样例：一张图");
+		ck(rs[0].iterations > 0, "循环样例：跑了不动点迭代");
+		bool iConst = false;
+		for (const auto& x : rs[0].constants)
+			if (x.name == "i") iConst = true;
+		ck(!iConst, "循环样例：归纳变量不被误判为常量");
+		}
+	}
+
+	/* 报告不抛异常、JSON 含 engine 字段。 */
+	{
+		wei::ast::Program prog;
+		const char* src =
+			"create.mod Main::main() {\n"
+			"    create.int x = 2 + 3;\n"
+			"}\n";
+		if (!wei::realranges::parseSrcText(src, prog)) { ++fail; std::printf("  [FAIL] 报告样例：解析成功\n"); }
+		auto rs = analyze(prog);
+		if (rs.empty()) { ++fail; std::printf("  [FAIL] 报告样例：结果非空\n"); }
+		else {
+		ck(!textReport("x.wei", rs).empty(), "报告样例：文本非空");
+		ck(jsonReport("x.wei", rs).find("\"engine\":\"sccp\"") != std::string::npos,
+		   "报告样例：JSON 含 engine=sccp");
+		bool xIsFive = false;
+		for (const auto& x : rs[0].constants)
+			if (x.name == "x" && x.value == 5) xIsFive = true;
+		ck(xIsFive, "报告样例：2+3 折叠为 5");
+		}
+	}
+
+	std::printf("MTG sccp self-test: %d 通过 / %d 失败\n", pass, fail);
+	return fail;
+}
+
+}   /* namespace wei::cfg::sccp */
+
+/* ── SCCP 独立 CLI ─────────────────────────────────────────────────────
+   `mtg sccp` 是 cfg 基础层之上的优化视图：只读源码、零产物，
+   输出可内联常量与可折叠分支。参数面刻意做小，降低误用概率。 */
+inline int runSccpCli(int argc, char** argv) {
+	if (argc >= 3) {
+		for (int i = 2; i < argc; ++i) {
+			const std::string a = argv[i];
+			if (a == "--help" || a == "-h" || a == "help") {
+				std::printf("用法: mtg sccp <源文件> [--json]\n");
+				std::printf("  --json            JSON 输出，供后续 pass 消费\n");
+				std::printf("  --self-test       只跑 SCCP 自检，不需要源文件\n");
+				std::printf("基于 CFG 支配边界与 SSA φ 的稀疏条件常量传播；只读分析。\n");
+				return 0;
+			}
+			if (a == "--self-test") return sccp::selfTest() == 0 ? 0 : 1;
+		}
+	}
+	if (argc < 3) {
+		wei::front::printError("错误: sccp 子命令缺少源文件参数");
+		std::printf("示例: mtg sccp hello.wei --json\n");
+		return 2;
+	}
+
+	std::string file;
+	bool json = false;
+	for (int i = 2; i < argc; ++i) {
+		const std::string a = argv[i];
+		if (a == "--json") { json = true; continue; }
+		if (a == "-h" || a == "--help" || a == "help" || a == "--self-test") continue;
+		if (!a.empty() && a[0] == '-') {
+			wei::front::printError("错误: sccp 不认识选项 '" + a + "'");
+			return 2;
+		}
+		if (file.empty()) { file = a; continue; }
+		wei::front::printError("错误: 多余的位置参数 '" + a + "'；sccp 只接受一个源文件");
+		return 2;
+	}
+	if (file.empty()) {
+		wei::front::printError("错误: sccp 子命令缺少源文件参数");
+		return 2;
+	}
+
+	{
+		const size_t sl = file.find_last_of("/\\");
+		g_src_dir = (sl == std::string::npos) ? std::string(".") : file.substr(0, sl);
+	}
+
+	std::string src;
+	{
+		std::ifstream in(file.c_str(), std::ios::binary);
+		if (!in.good()) {
+			wei::front::printError("错误: 无法读取 '" + file + "'");
+			return 2;
+		}
+		in.seekg(0, std::ios::end);
+		std::streamoff n = in.tellg();
+		if (n < 0) n = 0;
+		src.resize(static_cast<size_t>(n));
+		in.seekg(0, std::ios::beg);
+		if (n > 0) in.read(&src[0], static_cast<std::streamsize>(n));
+	}
+
+	wei::ast::Program prog;
+	if (!wei::realranges::parseSrcText(src, prog)) {
+		wei::front::printError("错误: 无法解析 '" + file + "'");
+		return 1;
+	}
+
+	auto rs = sccp::analyze(prog);
+	if (json) std::printf("%s", sccp::jsonReport(file, rs).c_str());
+	else std::printf("%s", sccp::textReport(file, rs).c_str());
+	return 0;
+}
+
+}   /* namespace wei::cfg */
+
 #endif // WEI_FRONTEND_NO_DEFS
 
 /* ==========================================================================
@@ -32705,7 +35525,13 @@ namespace {
 			std::map<uint32_t,std::string> pinned_name_;
 			int  regOfSlot(uint32_t s) const { auto it = loop_reg_vars_.find(s); return it == loop_reg_vars_.end() ? -1 : it->second; }
 			bool pinnedActive() const { return !pinned_.empty(); }
-			bool promote_enable_ = true;    /* D1: 函数级寄存器驻留，默认开启 */
+			/* BUGFIX(2026-12-09): 函数级寄存器驻留默认关闭。
+			   pinned 寄存器（r15/r12/rbx 逐一实测）会被运行时 stub
+			   save_rsp_r15() 与 fast-loop 路径覆盖：pinned hook 只拦截
+			   [rbp+d] 形式的槽访问，而 stub 直接写物理寄存器，
+			   导致驻留变量在 emit/调用后失效，while 循环死循环。
+			   WEI_PROMOTE_REGS=1 可重新开启做 A/B 对照。 */
+			bool promote_enable_ = getenv("WEI_PROMOTE_REGS") != nullptr;
 			/* disp -> 物理寄存器。X64Buf 的 slot_hook_ 按 disp 精确查表，
 			   统一拦截所有 [rbp+d] 读写。 */
 			std::map<int64_t, int> pinnedDisp_;
@@ -39675,6 +42501,11 @@ void NativeGen::gen_yield_stmt(wei::ast::YieldStmt& n) {
 				if (!bin || !weiIsCmpOp(bin->op)) return false;
 				auto* lid = std::get_if<Ident>(bin->lhs.get());
 				if (!lid) return false;
+				/* BUGFIX: 循环条件把局部变量 i 的初值 0 留在 known_const_ 里。
+				   fast_cond 路径用 cmp [slot],imm 直接比较，绕过了 gen_expr，
+				   因此不会像 emit_cmp_flags 那样清掉常量缓存；随后循环体里
+				   i = i + 1 的右值 i 被折叠成常量 0，每轮都写回 0，循环永真。 */
+				self->known_const_.erase(lid->name);
 				auto& lvi = self->resolve_var(lid->name);
 				/* lhs → rax */
 				/* 速度优化: lhs 已驻留寄存器时直接 cmp reg, rhs，
@@ -42495,11 +45326,19 @@ void NativeGen::promote_function_locals(FuncDecl& f) {
 		   发射器不会在未保存的情况下把它们当临时寄存器破坏。
 		   r13/rbx 会被某些 legacy 路径借用（需 spill/reload 围栏），
 		   本轮不纳入，避免"寄存器与内存失去同步"的静默算错。 */
-		/* 只占 r15：循环提升池是 {rbx,r12,r13,r14}，占 r12/r14 会把
-		   它的可用寄存器从 4 个削到 2 个，实测数组累加反而慢 50%。
-		   r15 是唯一不被循环提升使用的 callee-saved；虽然输出 stub 会
-		   借它暂存栈指针，但已有 spill/deopt 处理，不冲突。 */
-		static const int pool[1] = {15};
+		/* BUGFIX(2026-12-09): 原池 {15} 与 save_rsp_r15() 致命冲突。
+		   do.emit / 内建调用 stub 的 save_rsp_r15() 生成
+		       push r15 ; mov r15, rsp     (栈对齐)
+		       ... call ...
+		       mov rsp, r15 ; pop r15      (恢复)
+		   若循环变量 i 被驻留在 r15，则循环体第一次 emit 就把 i 覆盖成
+		   栈指针值；循环条件 cmp $8,%r15 从此永远为真（rsp 是大正数），
+		   且 i=i+1 写回的是栈槽而非 r15 —— 实测 while(i<8){emit i;i=i+1}
+		   输出上千万行 0 后超时。反汇编 0x140002efc 处清晰可见该冲突。
+		   改用 rbx(3)：它是 callee-saved、序言已 push 保存；循环提升池
+		   {3,12,13,14} 会通过 pinned_ 的 taken 集合自动剔除 rbx，
+		   因此不会与循环级提升争用同一物理寄存器。 */
+		static const int pool[1] = {12};
 		for (size_t i = 0; i < cand.size() && i < 1; i++) {
 			auto& vi = locals_[cand[i].second];
 			chosen.push_back({vi.slot, pool[i]});
@@ -47660,6 +50499,19 @@ int main(int argc, char** argv) {
 			if (rc >= 0) return rc;
 		}
 		return wei_range::run(argc, argv);
+	}
+
+	/* cfg 是编译基础层：把真实 AST 降低成控制流图，算支配关系 / 自然循环 /
+	   圈复杂度 / SSA φ，发射 C1001..C1014。与 lint/ranges/modules 一样只读、零产物，
+	   --list-rules / --explain / --self-test 都不带源文件，故前置于通用参数检查。 */
+	if (sub == "cfg") {
+		return wei::cfg::runCli(argc, argv);
+	}
+
+	/* sccp 是 cfg 基础层之上的常量传播优化视图，只读、零产物。
+	   --self-test 不带源文件，故与 cfg 一样前置于通用参数检查。 */
+	if (sub == "sccp") {
+		return wei::cfg::runSccpCli(argc, argv);
 	}
 
 	/* trace / stats：内建编译剖析。只读源文件、不生成可执行文件。

@@ -1,7 +1,0 @@
-create.mod Main::main() {
-    create.int n = 0;
-    loop (4) {
-        n = n + 10;
-    }
-    do.emit::n;
-}
