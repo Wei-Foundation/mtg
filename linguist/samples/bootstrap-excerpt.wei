@@ -1,0 +1,80 @@
+// MTG bootstrap stage1 (subset: bootstrap-subset-v1)
+// Build with: mtg.exe build src/bootstrap.wei -o bootstrap.exe
+// This file must only use the frozen subset in src/BOOTSTRAP.md.
+
+create.mod Mem::alloc(int n).omni {
+    return __rt_alloc(n);
+}
+
+create.mod Mem::free(omni p) {
+    __rt_free(p);
+}
+
+create.mod Cast::text(omni x).char {
+    return x;
+}
+
+create.mod Cast::toPtr(omni x).omni {
+    return x;
+}
+
+create.mod Cast::num(omni x).int {
+    return x;
+}
+
+// Read/write a non-negative 64-bit little-endian value at addr + off.
+// NOTE: stage0 codegen mis-compiles loops whose body calls __store_byte /
+// __byte_at (the loop counter stops advancing), so both helpers are unrolled.
+create.mod Mem::load64(ptr.int addr, int off).int {
+    create.int v = 0;
+    v = v * 256 + __byte_at(addr, off + 7);
+    v = v * 256 + __byte_at(addr, off + 6);
+    v = v * 256 + __byte_at(addr, off + 5);
+    v = v * 256 + __byte_at(addr, off + 4);
+    v = v * 256 + __byte_at(addr, off + 3);
+    v = v * 256 + __byte_at(addr, off + 2);
+    v = v * 256 + __byte_at(addr, off + 1);
+    v = v * 256 + __byte_at(addr, off + 0);
+    return v;
+}
+
+create.mod Mem::store64(ptr.int addr, int off, int value) {
+    create.int v = value;
+    __store_byte(addr, off + 0, v % 256);
+    v = v / 256;
+    __store_byte(addr, off + 1, v % 256);
+    v = v / 256;
+    __store_byte(addr, off + 2, v % 256);
+    v = v / 256;
+    __store_byte(addr, off + 3, v % 256);
+    v = v / 256;
+    __store_byte(addr, off + 4, v % 256);
+    v = v / 256;
+    __store_byte(addr, off + 5, v % 256);
+    v = v / 256;
+    __store_byte(addr, off + 6, v % 256);
+    v = v / 256;
+    __store_byte(addr, off + 7, v % 256);
+}
+
+create.mod Ctx::get(ptr.int ctx, int off).int {
+    return Mem::load64(ctx, off);
+}
+
+create.mod Ctx::set(ptr.int ctx, int off, int value) {
+    Mem::store64(ctx, off, value);
+}
+
+create.mod Cmd::line().omni {
+    return __command_line();
+}
+
+create.mod Str::len(char s).int {
+    create.int i = 0;
+    while (__byte_at(s, i) != 0) {
+        i = i + 1;
+    }
+    return i;
+}
+
+create.mod Str::eq(char a, char b).int {
