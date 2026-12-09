@@ -109,7 +109,8 @@ int main(int argc, char** argv) {
     {
         const Result r = runCli(exe, "--list-codes --check", "audit");
         check(r.code == 0, "手册自检退出 0");
-        check(contains(r.out, "手册 20 条"), "手册条目数已含 E0412 / E0413");
+        check(contains(r.out, "未登记 0") && contains(r.out, "未引用 0"),
+              "手册与发射码双向对齐：未登记 0 / 未引用 0（新增错误码 E0316 后仍成立）");
         check(!contains(r.err, "缺失手册条目") && !contains(r.err, "孤立手册条目"),
               "自检无缺失/孤立条目");
     }
