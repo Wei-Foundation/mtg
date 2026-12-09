@@ -27,15 +27,15 @@
     "vendor/",
     "scripts/",
     "src/main.cpp",
-    "src/spec.h",
+    "src/BOOTSTRAP.md",
+    "src/bootstrap.wei",
     "README.md",
     "CHANGELOG.md",
     "LICENSE"
   ],
   "scripts": {
     "build:compiler": "node scripts/build.js",
-    "test": "node scripts/smoke.js",
-    "ide": "node ide/server.js"
+    "test": "node scripts/smoke.js"
   },
   "engines": {
     "node": ">=18"
