@@ -25,4 +25,4 @@
 
 # 4. 维语言源码识别（只做后缀识别，不强制替换 C++）
 *.wei linguist-language=Wei
-*.wei linguist-detectable
+*.wei linguist-detectable=true
